@@ -4,7 +4,7 @@ Luau拡張のAPI対応と契約の参照資料。pi v0.84.3の `packages/coding-
 
 ## Runtime
 
-- VM: `luaur-rt` (luaur v0.1.8)。現在のmanifestで有効なfeaturesは `serde`, `typecheck`, `send`。
+- VM: `luaur-rt` (luaur v0.2.0)。現在のmanifestで有効なfeaturesは `serde`, `typecheck`, `send`。
 - `ExtensionRuntime`は`Lua`を所有し、loader/bridgeは同じruntime handleを共有する。reloadでは新しい世代を構築する。
 - Every extension file is type-checked with `luaur-analysis` against the `@pillar` definitions before it runs. Files that fail type-checking are skipped with a warning listing the diagnostics; they do not abort startup. (pi compiles TS with jiti and fails the same way: per-file load error, other extensions continue.)
 - Extensions declare `--!strict` at the top; non-strict files still type-check under the checker's non-strict mode.
@@ -217,7 +217,7 @@ Return directions follow the same table. Handler return values that pi types as 
 
 保持量は **VM メモリ**（`VmBudget.memory_bytes`、既定 256 MiB、safepoint に到達しない単一の巨大確保も `MemoryError` で止まる）と **host 側 registry の登録数**（`HostRegistry::max_registrations`、既定 10,000）で有界。`pillar.exec` の出力 buffer も 4 MiB/stream で切る（`ExecResult.truncated`）。
 
-未完成として残るのは **coroutine 再開による完全な非同期化**（待ちの間 runtime lock を保持しない）。方式は 2 つの probe で確認済み。**採用するのは luaur の `async` feature**（mlua 互換の `create_async_function` / `Function::call_async`）で、host の実行器（CLI は tokio、engine はそのフレームループ）が待つ。エラーの制約: async future が `Err` を返すと luaur 0.1.8 は coroutine を park したままにするので、**結果テーブルにエラーを載せて Lua wrapper が `error(...)` を上げる**。
+未完成として残るのは **coroutine 再開による完全な非同期化**（待ちの間 runtime lock を保持しない）。方式は 2 つの probe で確認済み。**採用するのは luaur の `async` feature**（mlua 互換の `create_async_function` / `Function::call_async`）で、host の実行器（CLI は tokio、engine はそのフレームループ）が待つ。エラーの制約: async future が `Err` を返すと luaur 0.2.0 は coroutine を park したままにするので、**結果テーブルにエラーを載せて Lua wrapper が `error(...)` を上げる**。
 
 host 側の駆動（実装済み）: bridge は tool の execute future で **step ごとに runtime lock を取り**、待つ host 呼出は `HostCallRunner`（`bridge_to_agent_tools_with` の第2引数）に渡す。runner は lock を保持せずに自分の executor で実行する（CLI は `EffectBroker` の exec を `spawn_blocking`）。runner を渡さない既定は lock 下で inline 実行（state machine 以前と同じ挙動）。
 

@@ -7,7 +7,7 @@ pillar tracks two upstream projects. This document pins the revisions and define
 | Project | Role | Revision | Source |
 | --- | --- | --- | --- |
 | pi | Behavioral ground truth (all crates except `pillar-extensions` semantics source) | v0.84.3, commit `56700d42ed65a94a80af7376adb19a9298065164` | <https://github.com/earendil-works/pi> |
-| luaur | Extension runtime engine (VM, type checker, safe API) | v0.1.8, **fork** commit `2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1` (branch `azparam/custom`) | <https://github.com/vi2q/luaur> (upstream: <https://github.com/pjankiewicz/luaur>) |
+| luaur | Extension runtime engine (VM, type checker, safe API) | v0.2.0, **fork** commit `2d81c39cd3e2d8472a894a2a93b797cf7aa5b514` (branch `azparam/0.2.0`) | <https://github.com/vi2q/luaur> (upstream: <https://github.com/pjankiewicz/luaur>) |
 
 The pin lives in `UPSTREAM.toml` at the repo root:
 
@@ -18,9 +18,9 @@ commit = "56700d42ed65a94a80af7376adb19a9298065164"
 repository = "https://github.com/earendil-works/pi"
 
 [luaur]
-version = "0.1.8"
-commit = "2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1"
-branch = "azparam/custom"
+version = "0.2.0"
+commit = "2d81c39cd3e2d8472a894a2a93b797cf7aa5b514"
+branch = "azparam/0.2.0"
 repository = "https://github.com/vi2q/luaur"
 upstream = "https://github.com/pjankiewicz/luaur"
 ```

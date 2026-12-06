@@ -1079,8 +1079,8 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "luaur-analysis"
-version = "0.1.8"
-source = "git+https://github.com/vi2q/luaur?rev=2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1#2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1"
+version = "0.2.0"
+source = "git+https://github.com/vi2q/luaur?rev=2d81c39cd3e2d8472a894a2a93b797cf7aa5b514#2d81c39cd3e2d8472a894a2a93b797cf7aa5b514"
 dependencies = [
  "luaur-ast",
  "luaur-bytecode",
@@ -1093,24 +1093,24 @@ dependencies = [
 
 [[package]]
 name = "luaur-ast"
-version = "0.1.8"
-source = "git+https://github.com/vi2q/luaur?rev=2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1#2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1"
+version = "0.2.0"
+source = "git+https://github.com/vi2q/luaur?rev=2d81c39cd3e2d8472a894a2a93b797cf7aa5b514#2d81c39cd3e2d8472a894a2a93b797cf7aa5b514"
 dependencies = [
  "luaur-common",
 ]
 
 [[package]]
 name = "luaur-bytecode"
-version = "0.1.8"
-source = "git+https://github.com/vi2q/luaur?rev=2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1#2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1"
+version = "0.2.0"
+source = "git+https://github.com/vi2q/luaur?rev=2d81c39cd3e2d8472a894a2a93b797cf7aa5b514#2d81c39cd3e2d8472a894a2a93b797cf7aa5b514"
 dependencies = [
  "luaur-common",
 ]
 
 [[package]]
 name = "luaur-common"
-version = "0.1.8"
-source = "git+https://github.com/vi2q/luaur?rev=2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1#2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1"
+version = "0.2.0"
+source = "git+https://github.com/vi2q/luaur?rev=2d81c39cd3e2d8472a894a2a93b797cf7aa5b514#2d81c39cd3e2d8472a894a2a93b797cf7aa5b514"
 dependencies = [
  "libc",
  "windows-sys 0.52.0",
@@ -1118,8 +1118,8 @@ dependencies = [
 
 [[package]]
 name = "luaur-compiler"
-version = "0.1.8"
-source = "git+https://github.com/vi2q/luaur?rev=2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1#2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1"
+version = "0.2.0"
+source = "git+https://github.com/vi2q/luaur?rev=2d81c39cd3e2d8472a894a2a93b797cf7aa5b514#2d81c39cd3e2d8472a894a2a93b797cf7aa5b514"
 dependencies = [
  "luaur-ast",
  "luaur-bytecode",
@@ -1128,8 +1128,8 @@ dependencies = [
 
 [[package]]
 name = "luaur-config"
-version = "0.1.8"
-source = "git+https://github.com/vi2q/luaur?rev=2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1#2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1"
+version = "0.2.0"
+source = "git+https://github.com/vi2q/luaur?rev=2d81c39cd3e2d8472a894a2a93b797cf7aa5b514#2d81c39cd3e2d8472a894a2a93b797cf7aa5b514"
 dependencies = [
  "luaur-ast",
  "luaur-bytecode",
@@ -1140,8 +1140,8 @@ dependencies = [
 
 [[package]]
 name = "luaur-rt"
-version = "0.1.8"
-source = "git+https://github.com/vi2q/luaur?rev=2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1#2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1"
+version = "0.2.0"
+source = "git+https://github.com/vi2q/luaur?rev=2d81c39cd3e2d8472a894a2a93b797cf7aa5b514#2d81c39cd3e2d8472a894a2a93b797cf7aa5b514"
 dependencies = [
  "futures-util",
  "luaur-analysis",
@@ -1156,8 +1156,8 @@ dependencies = [
 
 [[package]]
 name = "luaur-vm"
-version = "0.1.8"
-source = "git+https://github.com/vi2q/luaur?rev=2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1#2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1"
+version = "0.2.0"
+source = "git+https://github.com/vi2q/luaur?rev=2d81c39cd3e2d8472a894a2a93b797cf7aa5b514#2d81c39cd3e2d8472a894a2a93b797cf7aa5b514"
 dependencies = [
  "luaur-common",
 ]

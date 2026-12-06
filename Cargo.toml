@@ -31,20 +31,20 @@ libc = "0.2"
 lto = "fat"
 codegen-units = 1
 
-# luaur is the *fork* (github.com/vi2q/luaur, branch `azparam/custom`), pinned to
+# luaur is the *fork* (github.com/vi2q/luaur, branch `azparam/0.2.0`), pinned to
 # a revision like every other upstream (docs/rules/06-upstream-sync.md). Its
 # fixes are required, not optional: running a tool call in a coroutine (the
-# cooperative host-call protocol) aborts the process in the released 0.1.8 VM
+# cooperative host-call protocol) aborts the process in the released VM (0.2.0 too)
 # (`Thread::finish_resume` moved an errored coroutine's whole register window to
 # the parent, tripping `lua_xmove`'s frame check — SIGTRAP).
 #
 # For luaur development, replace these with `path = "../luaur-fork/crates/…"`.
 [patch.crates-io]
-luaur-analysis = { git = "https://github.com/vi2q/luaur", rev = "2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1" }
-luaur-ast = { git = "https://github.com/vi2q/luaur", rev = "2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1" }
-luaur-bytecode = { git = "https://github.com/vi2q/luaur", rev = "2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1" }
-luaur-common = { git = "https://github.com/vi2q/luaur", rev = "2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1" }
-luaur-compiler = { git = "https://github.com/vi2q/luaur", rev = "2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1" }
-luaur-config = { git = "https://github.com/vi2q/luaur", rev = "2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1" }
-luaur-rt = { git = "https://github.com/vi2q/luaur", rev = "2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1" }
-luaur-vm = { git = "https://github.com/vi2q/luaur", rev = "2bb4838d45b3dd3fe01dc45c0ad229a6c110ecd1" }
+luaur-analysis = { git = "https://github.com/vi2q/luaur", rev = "2d81c39cd3e2d8472a894a2a93b797cf7aa5b514" }
+luaur-ast = { git = "https://github.com/vi2q/luaur", rev = "2d81c39cd3e2d8472a894a2a93b797cf7aa5b514" }
+luaur-bytecode = { git = "https://github.com/vi2q/luaur", rev = "2d81c39cd3e2d8472a894a2a93b797cf7aa5b514" }
+luaur-common = { git = "https://github.com/vi2q/luaur", rev = "2d81c39cd3e2d8472a894a2a93b797cf7aa5b514" }
+luaur-compiler = { git = "https://github.com/vi2q/luaur", rev = "2d81c39cd3e2d8472a894a2a93b797cf7aa5b514" }
+luaur-config = { git = "https://github.com/vi2q/luaur", rev = "2d81c39cd3e2d8472a894a2a93b797cf7aa5b514" }
+luaur-rt = { git = "https://github.com/vi2q/luaur", rev = "2d81c39cd3e2d8472a894a2a93b797cf7aa5b514" }
+luaur-vm = { git = "https://github.com/vi2q/luaur", rev = "2d81c39cd3e2d8472a894a2a93b797cf7aa5b514" }

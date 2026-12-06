@@ -14,7 +14,7 @@
 //! - the caller drives it with any executor (`futures::executor::block_on` here;
 //!   the CLI would pass tokio),
 //! - two waiting calls in one tool body work in sequence,
-//! - a host failure travels as a *result* the wrapper raises: luaur 0.1.8 parks
+//! - a host failure travels as a *result* the wrapper raises: luaur 0.2.0 parks
 //!   the coroutine when the async future itself resolves to `Err` (and when the
 //!   argument conversion fails), so the port must not rely on that path.
 
@@ -139,7 +139,7 @@ fn an_async_host_error_surfaces_as_a_lua_error() {
                 // The host's failure arrives when its work finishes, so the
                 // coroutine is suspended while it happens. It travels as a
                 // *result*: an `Err` from the future parks the coroutine in
-                // luaur 0.1.8 (see the note below), so the wrapper — which the
+                // luaur 0.2.0 (see the note below), so the wrapper — which the
                 // port generates anyway — raises it.
                 let value = SlotFuture { slot }.await;
                 lua.to_value(&value)

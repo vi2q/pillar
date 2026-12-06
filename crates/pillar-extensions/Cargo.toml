@@ -24,7 +24,7 @@ pillar-ai = { path = "../pillar-ai", default-features = false }
 # and resume when the host's future is ready, so the wait does not block the
 # extension's thread. The executor stays the host's —
 # luaur-rt is executor-agnostic like mlua.
-luaur-rt = { version = "0.1.8", features = ["serde"] }
+luaur-rt = { version = "0.2.0", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 futures = "0.3.31"
