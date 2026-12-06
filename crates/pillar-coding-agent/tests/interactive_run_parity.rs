@@ -382,6 +382,7 @@ fn run_options(agent_dir: PathBuf) -> InteractiveRunOptions {
         },
         transcript: TranscriptSettings::default(),
         markdown_transformers: Vec::new(),
+        tool_renderer_lookup: None,
         initial_message: None,
         initial_editor_text: None,
         initial_status: None,
