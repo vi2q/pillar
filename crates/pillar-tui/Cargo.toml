@@ -16,3 +16,7 @@ base64 = "0.23"
 # Raw mode / terminal size / Windows console handling. The process terminal is
 # excluded on wasm (host-provided terminal).
 crossterm = "0.29"
+
+# azparam builds this crate by path, and cargo asks such crates to inherit
+# azparam's [workspace.lints]; this one keeps none.
+[lints]

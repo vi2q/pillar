@@ -341,6 +341,8 @@ fn run_vm(
     let interrupted = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let interruption = interrupted.clone();
     lua.set_interrupt(move |_| {
+        // Its new name, `try_update`, is newer than the Rust 1.88 pillar supports.
+        #[allow(deprecated)]
         let reason =
             if signal.is_aborted() || started.elapsed() >= Duration::from_millis(DEADLINE_MS) {
                 1

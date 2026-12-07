@@ -64,3 +64,7 @@ required-features = ["extension-runtime"]
 [[test]]
 name = "vm_yield_depth_probe"
 required-features = ["extension-runtime"]
+
+# azparam builds this crate by path, and cargo asks such crates to inherit
+# azparam's [workspace.lints]; this one keeps none.
+[lints]

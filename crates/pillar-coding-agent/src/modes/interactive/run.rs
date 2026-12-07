@@ -1156,6 +1156,8 @@ fn pump_loop(
                 command,
                 UiCommand::ExtensionUi { .. } | UiCommand::ExtensionUiAsk { .. }
             ) {
+                // Its new name, `try_update`, is newer than the Rust 1.88 pillar supports.
+                #[allow(deprecated)]
                 let _ = ui_pending.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
                     Some(pending.saturating_sub(1))
                 });

@@ -38,3 +38,7 @@ libc.workspace = true
 
 [dev-dependencies]
 tokio = { version = "1.47", features = ["rt", "macros", "time"] }
+
+# azparam builds this crate by path, and cargo asks such crates to inherit
+# azparam's [workspace.lints]; this one keeps none.
+[lints]

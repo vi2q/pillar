@@ -50,3 +50,7 @@ generate-models = []
 name = "generate-models"
 path = "src/bin/generate-models.rs"
 required-features = ["generate-models"]
+
+# azparam builds this crate by path, and cargo asks such crates to inherit
+# azparam's [workspace.lints]; this one keeps none.
+[lints]

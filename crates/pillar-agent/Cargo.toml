@@ -48,3 +48,7 @@ tokio = { version = "1.47", features = ["fs", "process", "io-util"] }
 [dev-dependencies]
 tokio = { version = "1.47", features = ["rt", "macros", "time"] }
 filetime = "0.2"
+
+# azparam builds this crate by path, and cargo asks such crates to inherit
+# azparam's [workspace.lints]; this one keeps none.
+[lints]
