@@ -1355,48 +1355,6 @@ pub fn highlight_code(code: &str, lang: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-#[cfg(test)]
-mod syntax_highlight_tests {
-    use pillar_tui::markdown::{Markdown, MarkdownOptions};
-    use pillar_tui::text_utils::strip_terminal_sequences;
-
-    #[test]
-    fn styled_list_keeps_marker_with_first_line() {
-        super::init_theme(Some("light"));
-        let mut markdown = Markdown::new(
-            "## 実行・トランスポート\n- **run_command** / **run_commands_batch** – エンジンコマンドの単体・連続実行\n- **validate_commands_batch** – コマンドの一括バリデーション",
-            1,
-            0,
-            super::get_markdown_theme(),
-            None,
-            MarkdownOptions::default(),
-        );
-        let plain: Vec<_> = markdown
-            .render(80)
-            .iter()
-            .map(|line| strip_terminal_sequences(line))
-            .collect();
-        assert!(
-            plain
-                .iter()
-                .any(|line| line.contains("- run_command / run_commands_batch")),
-            "{plain:?}"
-        );
-    }
-
-    #[test]
-    fn rust_code_uses_distinct_syntax_colors() {
-        super::init_theme(Some("dark"));
-        let rendered = super::highlight_code("pub fn answer() -> u32 { 42 }", Some("rust"));
-        let colors = rendered[0]
-            .split("\x1b[38;2;")
-            .skip(1)
-            .filter_map(|part| part.split('m').next())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert!(colors.len() > 1);
-    }
-}
-
 /// Markdown theme backed by the active theme (upstream `getMarkdownTheme`).
 ///
 /// The closures read the global theme on every call, mirroring upstream's
@@ -1552,4 +1510,46 @@ pub fn detect_terminal_theme_for_auto<D: TerminalAutoThemeDetector + ?Sized>(
         return scheme;
     }
     detect_terminal_background_theme(ui, timeout_ms, env).theme
+}
+
+#[cfg(test)]
+mod syntax_highlight_tests {
+    use pillar_tui::markdown::{Markdown, MarkdownOptions};
+    use pillar_tui::text_utils::strip_terminal_sequences;
+
+    #[test]
+    fn styled_list_keeps_marker_with_first_line() {
+        super::init_theme(Some("light"));
+        let mut markdown = Markdown::new(
+            "## 実行・トランスポート\n- **run_command** / **run_commands_batch** – エンジンコマンドの単体・連続実行\n- **validate_commands_batch** – コマンドの一括バリデーション",
+            1,
+            0,
+            super::get_markdown_theme(),
+            None,
+            MarkdownOptions::default(),
+        );
+        let plain: Vec<_> = markdown
+            .render(80)
+            .iter()
+            .map(|line| strip_terminal_sequences(line))
+            .collect();
+        assert!(
+            plain
+                .iter()
+                .any(|line| line.contains("- run_command / run_commands_batch")),
+            "{plain:?}"
+        );
+    }
+
+    #[test]
+    fn rust_code_uses_distinct_syntax_colors() {
+        super::init_theme(Some("dark"));
+        let rendered = super::highlight_code("pub fn answer() -> u32 { 42 }", Some("rust"));
+        let colors = rendered[0]
+            .split("\x1b[38;2;")
+            .skip(1)
+            .filter_map(|part| part.split('m').next())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(colors.len() > 1);
+    }
 }

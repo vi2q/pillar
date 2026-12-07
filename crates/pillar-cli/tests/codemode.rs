@@ -547,16 +547,17 @@ async fn discovery_declares_deferred_tools_but_keeps_codemode_tools_undeclared()
     }
     fixture.queue("tool_search", json!({"query":"database","limit":8}));
     fixture.session.agent().prompt("discover").await.unwrap();
-    let contexts = fixture.contexts.lock().unwrap();
-    assert!(!contexts[0].tools.iter().any(|tool| tool.name == "deferred"));
-    assert!(contexts[1].tools.iter().any(|tool| tool.name == "deferred"));
-    assert!(
-        !contexts[1]
-            .tools
-            .iter()
-            .any(|tool| tool.name == "only_code" || tool.name == "hidden")
-    );
-    drop(contexts);
+    {
+        let contexts = fixture.contexts.lock().unwrap();
+        assert!(!contexts[0].tools.iter().any(|tool| tool.name == "deferred"));
+        assert!(contexts[1].tools.iter().any(|tool| tool.name == "deferred"));
+        assert!(
+            !contexts[1]
+                .tools
+                .iter()
+                .any(|tool| tool.name == "only_code" || tool.name == "hidden")
+        );
+    }
     let matches = value(&fixture.last_result());
     assert_eq!(matches.as_array().unwrap().len(), 2);
     assert!(matches[0]["inputSchema"].is_object());

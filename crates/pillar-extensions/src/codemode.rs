@@ -18,6 +18,8 @@ pub type ExecuteFuture =
     Pin<Box<dyn Future<Output = Result<Vec<ToolCallOutcome>, ToolExecuteError>> + Send>>;
 /// An isolated VM body that the host runs on a dedicated execution lane, never inline.
 pub type VmBody = Box<dyn FnOnce() + Send>;
+/// Declares discovered tools for subsequent requests and returns the newly declared names.
+pub type ActivateTools = Arc<dyn Fn(&[String]) -> Vec<String> + Send + Sync>;
 
 /// Explicit capabilities available to generated code.
 #[derive(Clone)]
@@ -31,7 +33,7 @@ pub struct CodeModeHost {
             + Sync,
     >,
     /// Declare discovered tools for subsequent requests; return newly declared names.
-    pub activate: Arc<dyn Fn(&[String]) -> Vec<String> + Send + Sync>,
+    pub activate: ActivateTools,
     /// Run the VM on a dedicated execution lane; its thread must never change.
     pub spawn_vm: Arc<dyn Fn(VmBody) -> Result<(), String> + Send + Sync>,
 }
