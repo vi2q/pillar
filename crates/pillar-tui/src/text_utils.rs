@@ -10,9 +10,6 @@
 //! combining marks, zero-width/control, East Asian wide/fullwidth, and
 //! RGI-emoji ranges); the width cache is a simple map.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-
 // ============================================================================
 // ANSI code extraction (upstream extractAnsiCode)
 // ============================================================================}
@@ -94,29 +91,76 @@ pub fn extract_ansi_code(chars: &[char], pos: usize) -> Option<AnsiCode> {
     })
 }
 
+fn ansi_code_byte_len(text: &str, pos: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if pos >= bytes.len() || bytes[pos] != 0x1b {
+        return None;
+    }
+    let next = *bytes.get(pos + 1)?;
+    if next == b'[' {
+        let mut j = pos + 2;
+        while j < bytes.len() && !matches!(bytes[j], b'm' | b'G' | b'K' | b'H' | b'J') {
+            j += 1;
+        }
+        if j < bytes.len() {
+            return Some(j + 1 - pos);
+        }
+        return None;
+    }
+    if next == b']' || next == b'_' {
+        let mut j = pos + 2;
+        while j < bytes.len() {
+            if bytes[j] == 0x07 {
+                return Some(j + 1 - pos);
+            }
+            if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                return Some(j + 2 - pos);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let next_char_len = if next < 0x80 {
+        1
+    } else {
+        text[pos + 1..].chars().next()?.len_utf8()
+    };
+    Some(1 + next_char_len)
+}
+
 /// Strip ANSI/OSC/APC sequences while preserving visible text (upstream
 /// `stripTerminalSequences`).
 pub fn strip_terminal_sequences(text: &str) -> String {
-    if !text.contains('\u{1b}') {
+    let Some(first_esc) = text.find('\u{1b}') else {
         return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
+    };
     let mut result = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        match extract_ansi_code(&chars, i) {
-            Some(ansi) => i += ansi.length,
+    result.push_str(&text[..first_esc]);
+    let mut i = first_esc;
+    while i < text.len() {
+        if let Some(len) = ansi_code_byte_len(text, i) {
+            i += len;
+        } else {
+            result.push('\u{1b}');
+            i += 1;
+        }
+        match text[i..].find('\u{1b}') {
+            Some(rel) => {
+                result.push_str(&text[i..i + rel]);
+                i += rel;
+            }
             None => {
-                result.push(chars[i]);
-                i += 1;
+                result.push_str(&text[i..]);
+                break;
             }
         }
     }
     result
 }
 
+#[inline]
 fn is_printable_ascii(text: &str) -> bool {
-    text.chars().all(|c| ('\u{20}'..='\u{7e}').contains(&c))
+    text.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
 // ============================================================================
@@ -243,48 +287,84 @@ pub fn is_cjk_break(ch: char) -> bool {
     )
 }
 
+fn is_extra_non_printing(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0600..=0x0605
+            | 0x06DD
+            | 0x070F
+            | 0x08E2
+            | 0xFFF9..=0xFFFB
+    )
+}
+
 /// Non-printing characters stripped before width computation (upstream
 /// `leadingNonPrintingRegex` / `nonPrintingCharRegex`).
 fn is_non_printing(ch: char) -> bool {
-    ch.is_control()
-        || is_mark_char(ch)
-        || is_default_ignorable(ch)
-        || matches!(ch as u32, 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB)
+    is_zero_width(ch) || is_extra_non_printing(ch)
 }
 
-/// Terminal width of a single grapheme (upstream `graphemeWidth`).
-pub fn grapheme_width(segment: &str) -> usize {
-    if segment == "\t" {
-        return 3;
+#[inline]
+fn single_char_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if (0x20..=0x7e).contains(&cp) {
+        return 1;
     }
-    let chars: Vec<char> = segment.chars().collect();
+    // Common CJK/Hiragana/Katakana/Hangul blocks never overlap with marks,
+    // zero-width, control, or emoji ranges (only U+3164 is default-ignorable;
+    // U+4DC0..=U+4DFF is Yijing Hexagrams, not East Asian wide).
+    if ((0x3041..=0x4DBF).contains(&cp) && cp != 0x3164)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+    {
+        return 2;
+    }
+    if is_terminal_spacing_mark(ch) {
+        return 1;
+    }
+    if is_zero_width(ch) {
+        return 0;
+    }
+    if could_be_emoji(ch, 1) && is_rgi_emoji(&[ch]) {
+        return 2;
+    }
+    if is_extra_non_printing(ch) {
+        return 0;
+    }
+    if (0x1F1E6..=0x1F1FF).contains(&cp) {
+        return 2;
+    }
+    if east_asian_width_two_cells(ch) {
+        2
+    } else {
+        1
+    }
+}
+
+fn grapheme_width_chars(chars: &[char]) -> usize {
     if chars.is_empty() {
         return 0;
     }
-    // Terminal-spacing marks occupy cells even without a base.
+    if chars.len() == 1 {
+        return single_char_width(chars[0]);
+    }
     if chars.iter().all(|c| is_terminal_spacing_mark(*c)) {
         return chars.len();
     }
-    // Zero-width clusters.
     if chars.iter().all(|c| is_zero_width(*c)) {
         return 0;
     }
-    // Emoji (with pre-filter).
-    if could_be_emoji(chars[0], chars.len()) && is_rgi_emoji(&chars) {
+    if could_be_emoji(chars[0], chars.len()) && is_rgi_emoji(chars) {
         return 2;
     }
-    // Base visible codepoint: strip leading non-printing.
-    let base: &[char] = {
-        let mut start = 0;
-        while start < chars.len() && is_non_printing(chars[start]) {
-            start += 1;
-        }
-        &chars[start..]
-    };
+    let mut start = 0;
+    while start < chars.len() && is_non_printing(chars[start]) {
+        start += 1;
+    }
+    let base = &chars[start..];
     let Some(base_ch) = base.first().copied() else {
         return 0;
     };
-    // Regional indicators render as full-width emoji.
     if (0x1F1E6..=0x1F1FF).contains(&(base_ch as u32)) {
         return 2;
     }
@@ -293,7 +373,6 @@ pub fn grapheme_width(segment: &str) -> usize {
     } else {
         1
     };
-    // Count trailing visible code points terminals may allocate cells for.
     let mut follows_mark = false;
     for ch in base.iter().skip(1) {
         if is_terminal_spacing_mark(*ch) {
@@ -318,81 +397,189 @@ pub fn grapheme_width(segment: &str) -> usize {
     width
 }
 
+/// Terminal width of a single grapheme (upstream `graphemeWidth`).
+pub fn grapheme_width(segment: &str) -> usize {
+    if segment == "\t" {
+        return 3;
+    }
+    let mut iter = segment.chars();
+    let Some(first) = iter.next() else {
+        return 0;
+    };
+    let Some(second) = iter.next() else {
+        return single_char_width(first);
+    };
+    let mut stack = ['\0'; 16];
+    stack[0] = first;
+    stack[1] = second;
+    let mut len = 2usize;
+    let mut overflow: Vec<char> = Vec::new();
+    for ch in iter {
+        if !overflow.is_empty() {
+            overflow.push(ch);
+        } else if len < stack.len() {
+            stack[len] = ch;
+            len += 1;
+        } else {
+            overflow.reserve(stack.len() + 4);
+            overflow.extend_from_slice(&stack);
+            overflow.push(ch);
+        }
+    }
+    if overflow.is_empty() {
+        grapheme_width_chars(&stack[..len])
+    } else {
+        grapheme_width_chars(&overflow)
+    }
+}
+
 // ============================================================================
 // visibleWidth
 // ============================================================================}
 
-const WIDTH_CACHE_SIZE: usize = 512;
+struct ClusterBuf {
+    inline: [char; 16],
+    len: usize,
+    overflow: Vec<char>,
+}
 
-fn width_cache() -> &'static Mutex<BTreeMap<String, usize>> {
-    static CACHE: std::sync::OnceLock<Mutex<BTreeMap<String, usize>>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+impl ClusterBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: ['\0'; 16],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    fn set_single(&mut self, ch: char) {
+        self.inline[0] = ch;
+        self.len = 1;
+    }
+
+    #[inline]
+    fn push(&mut self, ch: char) {
+        if !self.overflow.is_empty() {
+            self.overflow.push(ch);
+        } else if self.len < self.inline.len() {
+            self.inline[self.len] = ch;
+            self.len += 1;
+        } else {
+            self.overflow.reserve(self.inline.len() + 4);
+            self.overflow.extend_from_slice(&self.inline);
+            self.overflow.push(ch);
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> usize {
+        if self.overflow.is_empty() {
+            let w = match self.len {
+                0 => 0,
+                1 => single_char_width(self.inline[0]),
+                n => grapheme_width_chars(&self.inline[..n]),
+            };
+            self.len = 0;
+            w
+        } else {
+            let w = grapheme_width_chars(&self.overflow);
+            self.overflow.clear();
+            self.len = 0;
+            w
+        }
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char, width: &mut usize) {
+        if is_mark_char(ch) || (is_default_ignorable(ch) && self.is_empty()) {
+            self.push(ch);
+            return;
+        }
+        if self.is_empty() {
+            self.set_single(ch);
+            return;
+        }
+        *width += self.flush();
+        self.set_single(ch);
+    }
 }
 
 /// Calculate the visible width of a string in terminal columns (upstream
 /// `visibleWidth`): tabs are 3 columns, escape sequences don't count, and
-/// each grapheme contributes its terminal width. An LRU-bounded cache
-/// mirrors upstream.
+/// each grapheme contributes its terminal width.
 pub fn visible_width(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
     if is_printable_ascii(text) {
-        return text.chars().count();
+        return text.len();
     }
-    if let Some(cached) = width_cache().lock().unwrap().get(text) {
-        return *cached;
-    }
-    let mut clean = text.to_string();
-    if clean.contains('\t') {
-        clean = clean.replace('\t', "   ");
-    }
-    let chars: Vec<char> = clean.chars().collect();
-    let stripped: String = if clean.contains('\u{1b}') {
-        let mut out = String::with_capacity(clean.len());
-        let mut i = 0;
-        while i < chars.len() {
-            match extract_ansi_code(&chars, i) {
-                Some(ansi) => i += ansi.length,
-                None => {
-                    out.push(chars[i]);
-                    i += 1;
-                }
-            }
-        }
-        out
-    } else {
-        clean
-    };
-    // Grapheme clustering: the port treats each char as its own cluster
-    // (divergence: Intl.Segmenter merges combining sequences — the width
-    // computation compensates via mark handling below).
+    let bytes = text.as_bytes();
     let mut width = 0usize;
-    let mut pending: Vec<char> = Vec::new();
-    for ch in stripped.chars() {
-        // Start a new cluster when the char is not a mark/zero-width.
-        if is_mark_char(ch) || is_default_ignorable(ch) && pending.is_empty() {
-            pending.push(ch);
+    let mut pending = ClusterBuf::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..=0x7e).contains(&b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (0x20..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            let run_len = i - start;
+            width += pending.flush();
+            // Every byte except the last is followed by printable ASCII, so it cannot
+            // start a combining-mark cluster and contributes 1 cell directly.
+            width += run_len - 1;
+            pending.set_single(bytes[i - 1] as char);
             continue;
         }
-        if pending.is_empty() {
-            pending.push(ch);
+        if b == 0x1b {
+            // Upstream replaces `\t` with 3 spaces before stripping escapes, so `ESC \t`
+            // consumes `ESC <sp>` as a 2-char escape and leaves two visible spaces.
+            if bytes.get(i + 1) == Some(&b'\t') {
+                width += pending.flush();
+                width += 1;
+                pending.set_single(' ');
+                i += 2;
+                continue;
+            }
+            if let Some(len) = ansi_code_byte_len(text, i) {
+                i += len;
+                continue;
+            }
+            pending.push_char('\u{1b}', &mut width);
+            i += 1;
             continue;
         }
-        width += grapheme_width(&pending.iter().collect::<String>());
-        pending = vec![ch];
+        if b == b'\t' {
+            width += pending.flush();
+            width += 2;
+            pending.set_single(' ');
+            i += 1;
+            continue;
+        }
+        if b < 0x80 {
+            pending.push_char(b as char, &mut width);
+            i += 1;
+            continue;
+        }
+        for ch in text[i..].chars() {
+            if ch.is_ascii() {
+                break;
+            }
+            pending.push_char(ch, &mut width);
+            i += ch.len_utf8();
+        }
     }
-    if !pending.is_empty() {
-        width += grapheme_width(&pending.iter().collect::<String>());
-    }
-    let mut cache = width_cache().lock().unwrap();
-    if cache.len() >= WIDTH_CACHE_SIZE
-        && let Some(first) = cache.keys().next().cloned()
-    {
-        cache.remove(&first);
-    }
-    cache.insert(text.to_string(), width);
-    width
+    width + pending.flush()
 }
 
 /// Split text into grapheme-ish clusters (upstream
@@ -1285,4 +1472,149 @@ pub fn get_osc8_link_at_column(line: &str, column: usize) -> Option<String> {
         i = text_end;
     }
     None
+}
+
+#[cfg(test)]
+mod visible_width_tests {
+    use super::*;
+
+    fn reference_visible_width(text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let mut clean = text.to_string();
+        if clean.contains('\t') {
+            clean = clean.replace('\t', "   ");
+        }
+        let chars: Vec<char> = clean.chars().collect();
+        let stripped: String = if clean.contains('\u{1b}') {
+            let mut out = String::with_capacity(clean.len());
+            let mut i = 0;
+            while i < chars.len() {
+                match extract_ansi_code(&chars, i) {
+                    Some(ansi) => i += ansi.length,
+                    None => {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            }
+            out
+        } else {
+            clean
+        };
+        let mut width = 0usize;
+        let mut pending: Vec<char> = Vec::new();
+        for ch in stripped.chars() {
+            if is_mark_char(ch) || is_default_ignorable(ch) && pending.is_empty() {
+                pending.push(ch);
+                continue;
+            }
+            if pending.is_empty() {
+                pending.push(ch);
+                continue;
+            }
+            width += grapheme_width(&pending.iter().collect::<String>());
+            pending = vec![ch];
+        }
+        if !pending.is_empty() {
+            width += grapheme_width(&pending.iter().collect::<String>());
+        }
+        width
+    }
+
+    #[test]
+    fn visible_width_and_strip_match_reference_on_edge_cases() {
+        let long_marks = format!("a{}", "\u{0301}".repeat(24));
+        let cases = [
+            "",
+            "hello world",
+            "日本語とASCII混在",
+            "\t",
+            "\t\t",
+            "a\tb\tc",
+            "\t\u{0301}",
+            "\u{1b}\t",
+            "\u{1b}\ta",
+            "\u{1b}日rest",
+            "\u{1b}[31mred\u{1b}[0m",
+            "\u{1b}[32me\u{1b}[0m\u{0301}",
+            "\u{1b}[32ma\u{1b}[0m\u{0903}",
+            "\u{1b}[31m\t\u{1b}[0m",
+            "\u{1b}[unterminated",
+            "trailing\u{1b}",
+            "\u{1b}]8;;https://example.com\u{7}link\u{1b}]8;;\u{7}",
+            "\u{1b}]8;;https://example.com\u{1b}\\link\u{1b}]8;;\u{1b}\\",
+            "\u{1b}_apc\tpayload\u{7}after",
+            "\u{1b}_apc\u{1b}\\after",
+            "\u{1b}_unterminated",
+            "\u{200b}abc",
+            "\u{0301}abc",
+            "\u{3164}abc",
+            "👍 🇯🇵 \u{0600}\u{FFF9}\u{0903}\u{1734}\u{302E}",
+            "e\u{0301}\u{0903}x",
+            "\x00\n\r\x7f",
+            long_marks.as_str(),
+        ];
+        for case in cases {
+            assert_eq!(
+                visible_width(case),
+                reference_visible_width(case),
+                "visible_width mismatch for {case:?}"
+            );
+            let ref_stripped = {
+                let chars: Vec<char> = case.chars().collect();
+                let mut out = String::new();
+                let mut i = 0;
+                while i < chars.len() {
+                    match extract_ansi_code(&chars, i) {
+                        Some(ansi) => i += ansi.length,
+                        None => {
+                            out.push(chars[i]);
+                            i += 1;
+                        }
+                    }
+                }
+                out
+            };
+            assert_eq!(
+                strip_terminal_sequences(case),
+                ref_stripped,
+                "strip_terminal_sequences mismatch for {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_char_width_matches_general_path_for_all_unicode_scalars() {
+        for ch in '\0'..=char::MAX {
+            if ch == '\t' {
+                continue;
+            }
+            let general = {
+                let chars = [ch];
+                if chars.iter().all(|c| is_terminal_spacing_mark(*c)) {
+                    1
+                } else if chars.iter().all(|c| is_zero_width(*c)) {
+                    0
+                } else if could_be_emoji(ch, 1) && is_rgi_emoji(&chars) {
+                    2
+                } else if is_non_printing(ch) {
+                    0
+                } else if (0x1F1E6..=0x1F1FF).contains(&(ch as u32))
+                    || east_asian_width_two_cells(ch)
+                {
+                    2
+                } else {
+                    1
+                }
+            };
+            assert_eq!(
+                single_char_width(ch),
+                general,
+                "single_char_width mismatch at U+{:04X}",
+                ch as u32
+            );
+        }
+    }
 }

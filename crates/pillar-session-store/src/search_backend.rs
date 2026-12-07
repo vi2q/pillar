@@ -33,11 +33,69 @@ pub struct SessionSearchOptions {
     pub limit: Option<usize>,
 }
 
-/// Ensure the FTS schema exists and backfill when freshly created
-/// (upstream `ensureSearchSchema`): an external-content fts5 table
-/// with trigram tokenization plus insert/delete/update triggers.
-/// apply_migrations variant over &Connection (upstream passes a
-/// mutable handle; the port uses an unchecked transaction).
+const SEARCH_SQL_UNFILTERED: &str = "\
+SELECT hit.id, hit.created_at, hit.metadata, hit.cwd, hit.parent_session_id,
+    name_fact.seq IS NOT NULL AS has_session_name,
+    name_fact.value AS session_name,
+    hit.entry_id, hit.timestamp, hit.score
+FROM (
+    SELECT s.id, s.created_at, s.metadata, s.cwd, s.parent_session_id,
+        se.id AS entry_id, se.timestamp, bm25(session_search_fts) AS score
+    FROM session_search_fts
+    JOIN entries AS se ON se.rowid = session_search_fts.rowid
+    JOIN sessions AS s ON s.id = se.session_id
+    WHERE session_search_fts MATCH ?1
+    ORDER BY score
+    LIMIT ?2
+) AS hit
+LEFT JOIN facts AS name_fact
+    ON name_fact.session_id = hit.id
+    AND name_fact.kind = 'name'
+    AND name_fact.key IS NULL
+    AND name_fact.seq = (
+        SELECT MAX(f.seq)
+        FROM facts AS f
+        WHERE f.session_id = hit.id AND f.kind = 'name' AND f.key IS NULL
+    )
+ORDER BY hit.score";
+
+const SEARCH_SQL_SINGLE_TYPE: &str = "\
+SELECT hit.id, hit.created_at, hit.metadata, hit.cwd, hit.parent_session_id,
+    name_fact.seq IS NOT NULL AS has_session_name,
+    name_fact.value AS session_name,
+    hit.entry_id, hit.timestamp, hit.score
+FROM (
+    SELECT s.id, s.created_at, s.metadata, s.cwd, s.parent_session_id,
+        se.id AS entry_id, se.timestamp, bm25(session_search_fts) AS score
+    FROM session_search_fts
+    JOIN entries AS se ON se.rowid = session_search_fts.rowid
+    JOIN sessions AS s ON s.id = se.session_id
+    WHERE session_search_fts MATCH ?1 AND se.type = ?2
+    ORDER BY score
+    LIMIT ?3
+) AS hit
+LEFT JOIN facts AS name_fact
+    ON name_fact.session_id = hit.id
+    AND name_fact.kind = 'name'
+    AND name_fact.key IS NULL
+    AND name_fact.seq = (
+        SELECT MAX(f.seq)
+        FROM facts AS f
+        WHERE f.session_id = hit.id AND f.kind = 'name' AND f.key IS NULL
+    )
+ORDER BY hit.score";
+
+const SCHEMA_READY_SQL: &str = "\
+SELECT
+    (SELECT COUNT(*) FROM sqlite_master
+     WHERE (type = 'table' AND name = 'session_search_fts')
+        OR (type = 'trigger' AND name IN (
+            'session_search_fts_ai',
+            'session_search_fts_ad',
+            'session_search_fts_au'
+        ))) = 4
+    AND EXISTS (SELECT 1 FROM migrations WHERE id = ?1)";
+
 fn apply_migrations_on(db: &Connection) -> Result<(), crate::branch_cache::StorageError> {
     crate::migrations::ensure_migrations_table(db)
         .map_err(|error| crate::branch_cache::StorageError::new("storage", error.to_string()))?;
@@ -68,7 +126,47 @@ fn apply_migrations_on(db: &Connection) -> Result<(), crate::branch_cache::Stora
     Ok(())
 }
 
-fn ensure_search_schema(db: &Connection) -> rusqlite::Result<()> {
+/// Read-only check so initialized databases never execute DDL or take a write
+/// transaction during [`search_sessions`], preserving concurrent WAL readers
+/// and supporting read-only connections.
+fn search_schema_ready(db: &Connection) -> bool {
+    let Some(first_migration) = crate::migrations::MIGRATIONS.first() else {
+        return false;
+    };
+    let Ok(mut stmt) = db.prepare_cached(SCHEMA_READY_SQL) else {
+        return false;
+    };
+    if !stmt
+        .query_row([first_migration.id], |row| row.get::<_, i64>(0))
+        .is_ok_and(|ready| ready != 0)
+    {
+        return false;
+    }
+    if crate::migrations::MIGRATIONS.len() == 1 {
+        return true;
+    }
+    let Ok(mut mig_stmt) =
+        db.prepare_cached("SELECT 1 FROM migrations WHERE id = ?1 LIMIT 1")
+    else {
+        return false;
+    };
+    crate::migrations::MIGRATIONS[1..]
+        .iter()
+        .all(|migration| mig_stmt.query_row([migration.id], |_| Ok(())).is_ok())
+}
+
+/// Ensure migrations and the FTS5 search schema (virtual table + sync triggers,
+/// backfilling existing entries when freshly created) exist on `db`.
+///
+/// Calling this once after opening a connection avoids any write transaction
+/// on the first [`search_sessions`] call.
+pub fn ensure_search_schema(db: &Connection) -> rusqlite::Result<()> {
+    if search_schema_ready(db) {
+        return Ok(());
+    }
+    apply_migrations_on(db).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error.into())
+    })?;
     let fts_exists: bool = db
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_search_fts' LIMIT 1",
@@ -111,6 +209,123 @@ fn ensure_search_schema(db: &Connection) -> rusqlite::Result<()> {
     transaction.commit()
 }
 
+fn format_fts_phrase_query(query_text: &str) -> String {
+    if !query_text.contains('"') {
+        let mut query = String::with_capacity(query_text.len() + 2);
+        query.push('"');
+        query.push_str(query_text);
+        query.push('"');
+        return query;
+    }
+    let mut query = String::with_capacity(query_text.len() + 4);
+    query.push('"');
+    for (idx, part) in query_text.split('"').enumerate() {
+        if idx > 0 {
+            query.push_str("\"\"");
+        }
+        query.push_str(part);
+    }
+    query.push('"');
+    query
+}
+
+fn map_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSearchHit> {
+    let session_row = crate::storage::SessionRow {
+        id: row.get(0)?,
+        created_at: row.get(1)?,
+        metadata: row.get(2)?,
+        cwd: row.get(3)?,
+        parent_session_id: row.get(4)?,
+        has_session_name: row.get::<_, i64>(5)? != 0,
+        session_name: row.get(6)?,
+    };
+    let metadata = decode_session_metadata(&session_row, "").map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error.into())
+    })?;
+    Ok(SessionSearchHit {
+        session_id: session_row.id,
+        metadata,
+        entry_id: row.get(7)?,
+        timestamp: row.get(8)?,
+        score: row.get(9)?,
+    })
+}
+
+fn execute_search_query(
+    db: &Connection,
+    query: &str,
+    options: &SessionSearchOptions,
+) -> Result<Vec<SessionSearchHit>, rusqlite::Error> {
+    let limit = options.limit.map(|limit| limit as i64).unwrap_or(-1);
+    match options.entry_types.as_deref() {
+        None => {
+            let mut statement = db.prepare_cached(SEARCH_SQL_UNFILTERED)?;
+            let rows = statement.query_map(rusqlite::params![query, limit], map_search_hit)?;
+            rows.collect()
+        }
+        Some([single_type]) => {
+            let mut statement = db.prepare_cached(SEARCH_SQL_SINGLE_TYPE)?;
+            let rows = statement
+                .query_map(rusqlite::params![query, single_type, limit], map_search_hit)?;
+            rows.collect()
+        }
+        Some(entry_types) => {
+            let mut placeholders = String::with_capacity(entry_types.len() * 4);
+            for index in 0..entry_types.len() {
+                if index > 0 {
+                    placeholders.push_str(", ");
+                }
+                use std::fmt::Write;
+                let _ = write!(&mut placeholders, "?{}", index + 2);
+            }
+            let limit_param = entry_types.len() + 2;
+            let sql = format!(
+                "SELECT hit.id, hit.created_at, hit.metadata, hit.cwd, hit.parent_session_id,
+                    name_fact.seq IS NOT NULL AS has_session_name,
+                    name_fact.value AS session_name,
+                    hit.entry_id, hit.timestamp, hit.score
+                FROM (
+                    SELECT s.id, s.created_at, s.metadata, s.cwd, s.parent_session_id,
+                        se.id AS entry_id, se.timestamp, bm25(session_search_fts) AS score
+                    FROM session_search_fts
+                    JOIN entries AS se ON se.rowid = session_search_fts.rowid
+                    JOIN sessions AS s ON s.id = se.session_id
+                    WHERE session_search_fts MATCH ?1 AND se.type IN ({placeholders})
+                    ORDER BY score
+                    LIMIT ?{limit_param}
+                ) AS hit
+                LEFT JOIN facts AS name_fact
+                    ON name_fact.session_id = hit.id
+                    AND name_fact.kind = 'name'
+                    AND name_fact.key IS NULL
+                    AND name_fact.seq = (
+                        SELECT MAX(f.seq)
+                        FROM facts AS f
+                        WHERE f.session_id = hit.id AND f.kind = 'name' AND f.key IS NULL
+                    )
+                ORDER BY hit.score"
+            );
+            let mut statement = db.prepare_cached(&sql)?;
+            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(entry_types.len() + 2);
+            params.push(&query);
+            for entry_type in entry_types {
+                params.push(entry_type);
+            }
+            params.push(&limit);
+            let rows = statement.query_map(params.as_slice(), map_search_hit)?;
+            rows.collect()
+        }
+    }
+}
+
+fn is_missing_schema_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(_, Some(message))
+            if message.contains("no such table") || message.contains("no such column")
+    )
+}
+
 /// Search sessions by entry payload text (upstream
 /// `SqliteSessionSearch.search`): FTS MATCH against the trigram
 /// index, joined to sessions and their latest name fact, ranked by
@@ -131,74 +346,18 @@ pub fn search_sessions(
     {
         return Ok(Vec::new());
     }
-    apply_migrations_on(db).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error.into())
-    })?;
-    ensure_search_schema(db)?;
-
-    let query = format!("\"{}\"", query_text.replace('"', "\"\""));
-    let mut predicates = vec!["session_search_fts MATCH ?1".to_string()];
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(query)];
-    if let Some(entry_types) = &options.entry_types {
-        let placeholders = (0..entry_types.len())
-            .map(|index| format!("?{}", index + 2))
-            .collect::<Vec<_>>()
-            .join(", ");
-        predicates.push(format!("se.type IN ({placeholders})"));
-        for entry_type in entry_types {
-            params.push(Box::new(entry_type.clone()));
+    let query = format_fts_phrase_query(query_text);
+    // Run the read-only search first so initialized connections never scan
+    // sqlite_master, issue DDL, or open a write transaction; fall back to
+    // initializing migrations + FTS5 only when the schema is absent.
+    match execute_search_query(db, &query, options) {
+        Ok(hits) => Ok(hits),
+        Err(error) if is_missing_schema_error(&error) => {
+            ensure_search_schema(db)?;
+            execute_search_query(db, &query, options)
         }
+        Err(error) => Err(error),
     }
-    params.push(Box::new(
-        options.limit.map(|limit| limit as i64).unwrap_or(-1),
-    ));
-    let limit_param = params.len();
-    let sql = format!(
-        "SELECT s.id, s.created_at, s.metadata, s.cwd, s.parent_session_id,
-            name_fact.seq IS NOT NULL AS has_session_name,
-            name_fact.value AS session_name,
-            se.id AS entry_id, se.timestamp, bm25(session_search_fts) AS score
-        FROM session_search_fts
-        JOIN entries AS se ON se.rowid = session_search_fts.rowid
-        JOIN sessions AS s ON s.id = se.session_id
-        LEFT JOIN facts AS name_fact
-            ON name_fact.session_id = s.id
-            AND name_fact.kind = 'name'
-            AND name_fact.key IS NULL
-            AND name_fact.seq = (
-                SELECT MAX(f.seq)
-                FROM facts AS f
-                WHERE f.session_id = s.id AND f.kind = 'name' AND f.key IS NULL
-            )
-        WHERE {}
-        ORDER BY score
-        LIMIT ?{limit_param}",
-        predicates.join(" AND ")
-    );
-    let mut statement = db.prepare(&sql)?;
-    let references: Vec<&dyn rusqlite::ToSql> = params.iter().map(|param| param.as_ref()).collect();
-    let rows = statement.query_map(references.as_slice(), |row| {
-        let session_row = crate::storage::SessionRow {
-            id: row.get(0)?,
-            created_at: row.get(1)?,
-            metadata: row.get(2)?,
-            cwd: row.get(3)?,
-            parent_session_id: row.get(4)?,
-            has_session_name: row.get::<_, i64>(5)? != 0,
-            session_name: row.get(6)?,
-        };
-        let metadata = decode_session_metadata(&session_row, "").map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error.into())
-        })?;
-        Ok(SessionSearchHit {
-            session_id: session_row.id,
-            metadata,
-            entry_id: row.get(7)?,
-            timestamp: row.get(8)?,
-            score: row.get(9)?,
-        })
-    })?;
-    rows.collect()
 }
 
 #[cfg(test)]
@@ -327,5 +486,94 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn search_runs_read_only_without_blocking_active_wal_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "pillar_r12_24_wal_ro_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sessions.db");
+        let db_path_str = db_path.to_str().unwrap();
+
+        let repo = SqliteSessionRepository::open_path(db_path_str, Default::default()).unwrap();
+        {
+            let guard = repo.db.lock().unwrap();
+            let db = guard.as_ref().unwrap();
+            db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        }
+        let storage = repo.create("s1", "/work", None, None).unwrap();
+        storage
+            .append_entry(message_entry("e1", "concurrent reader payload"), "main")
+            .unwrap();
+        storage.release().unwrap();
+        {
+            let guard = repo.db.lock().unwrap();
+            ensure_search_schema(guard.as_ref().unwrap()).unwrap();
+        }
+
+        // Hold an active write transaction on the writer connection while a
+        // separate read-only connection searches concurrently.
+        let writer_guard = repo.db.lock().unwrap();
+        let writer_db = writer_guard.as_ref().unwrap();
+        let write_tx = writer_db.unchecked_transaction().unwrap();
+        write_tx
+            .execute(
+                "INSERT INTO facts (session_id, seq, kind, key, value) VALUES ('s1', 999, 'name', NULL, 'uncommitted')",
+                [],
+            )
+            .unwrap();
+
+        let ro_db = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let hits = search_sessions(&ro_db, "concurrent reader", &SessionSearchOptions::default())
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry_id, "e1");
+
+        drop(ro_db);
+        write_tx.rollback().unwrap();
+        drop(writer_guard);
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_handles_blank_db_multi_types_and_quoted_queries() {
+        // Fresh connection with no migrations applied yet lazily initializes schema.
+        let blank = Connection::open_in_memory().unwrap();
+        assert!(
+            search_sessions(&blank, "anything", &SessionSearchOptions::default())
+                .unwrap()
+                .is_empty()
+        );
+
+        let repo = SqliteSessionRepository::open_in_memory(Default::default()).unwrap();
+        let storage = repo.create("s1", "/work", None, None).unwrap();
+        storage
+            .append_entry(message_entry("e1", r#"quoted "alpha" token"#), "main")
+            .unwrap();
+        storage.release().unwrap();
+
+        let guard = repo.db.lock().unwrap();
+        let db = guard.as_ref().unwrap();
+        assert_eq!(format_fts_phrase_query(r#"a"b"c"#), r#""a""b""c""#);
+        let multi = search_sessions(
+            db,
+            r#""text":"quoted"#,
+            &SessionSearchOptions {
+                entry_types: Some(vec!["custom".to_string(), "message".to_string()]),
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].entry_id, "e1");
     }
 }
