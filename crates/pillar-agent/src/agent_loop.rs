@@ -1080,6 +1080,7 @@ async fn execute_prepared_tool_call(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_executed_tool_call(
     _current_context: &AgentContext,
     _assistant_message: &AssistantMessage,
