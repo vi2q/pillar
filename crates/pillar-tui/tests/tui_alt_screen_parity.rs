@@ -8,7 +8,7 @@ use pillar_tui::process_terminal::Terminal;
 use pillar_tui::tui::{Component, RenderLines, TuiStopOptions, render_lines};
 use pillar_tui::tui_alt_screen::{
     SearchSelectionMode, TuiAltScreen, TuiAltScreenOptions, is_mouse_sequence,
-    parse_sgr_mouse_event, parse_wheel_event,
+    parse_sgr_mouse_event, parse_wheel_event, should_enable_mouse,
 };
 
 #[derive(Default, Clone)]
@@ -469,11 +469,10 @@ fn start_enables_mouse_tracking_when_configured() {
     screen.start();
     let written = terminal.written();
     // Either the button-motion or the all-motion sequence, depending on the
-    // multiplexer detection of this environment.
-    assert!(
-        written.contains("\u{1b}[?1006h") && written.contains("\u{1b}[?1000h"),
-        "{written:?}"
-    );
+    // multiplexer detection of this environment; none where upstream keeps
+    // tracking off (Wayland on Linux).
+    let enabled = written.contains("\u{1b}[?1006h") && written.contains("\u{1b}[?1000h");
+    assert_eq!(enabled, should_enable_mouse(), "{written:?}");
 
     // A disabled mouse leaves tracking alone.
     let plain = RecorderTerminal::new(20, 3);

@@ -193,16 +193,17 @@ fn highlight_code_uses_the_upstream_no_language_fallback() {
     let dark = install_dark();
     let markdown = get_markdown_theme();
     let highlight = markdown.highlight_code.as_ref().expect("highlighter");
-    // divergence: no JS highlighter is ported, so every language takes
-    // upstream's "unknown language" path (plain `mdCodeBlock` painting).
-    assert_eq!(
-        highlight("let x = 1;\nlet y = 2;", Some("rust")),
-        vec![
-            dark.fg("mdCodeBlock", "let x = 1;"),
-            dark.fg("mdCodeBlock", "let y = 2;"),
-        ]
-    );
+    let code = "let x = 1;\nlet y = 2;";
+    let plain = vec![
+        dark.fg("mdCodeBlock", "let x = 1;"),
+        dark.fg("mdCodeBlock", "let y = 2;"),
+    ];
+    // A language syntect does not know takes upstream's "unknown language"
+    // path (plain `mdCodeBlock` painting), and so does a block without one.
+    assert_eq!(highlight(code, Some("no-such-language")), plain);
+    assert_eq!(highlight(code, None), plain);
     assert_eq!(highlight("", None), vec![dark.fg("mdCodeBlock", "")]);
+    assert_ne!(highlight(code, Some("rust")), plain);
 }
 
 // --- theme catalogue ------------------------------------------------------------------------------

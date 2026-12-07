@@ -134,7 +134,17 @@ async fn configured_extensions_contribute_callable_tools() {
     let wiring = build_extension_runner("", None, None, &configured);
     assert!(wiring.errors.is_empty(), "{:?}", wiring.errors);
 
-    let tools = wiring.custom_tools();
+    let all = wiring.custom_tools();
+    // Code mode's orchestrator and discovery tools join every Luau runner's.
+    let names: Vec<&str> = all.iter().map(|tool| tool.tool.name.as_str()).collect();
+    assert!(
+        names.contains(&"codemode") && names.contains(&"tool_search"),
+        "{names:?}"
+    );
+    let tools: Vec<_> = all
+        .into_iter()
+        .filter(|tool| !matches!(tool.tool.name.as_str(), "codemode" | "tool_search"))
+        .collect();
     assert_eq!(tools.len(), 1, "{tools:?}");
     assert_eq!(tools[0].tool.name, "shout");
     assert_eq!(tools[0].label, "Shout");

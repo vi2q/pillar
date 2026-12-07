@@ -637,7 +637,9 @@ fn the_lmpc_minimum_has_no_provider_catalog() {
 /// checked the terminal layer.
 #[test]
 fn the_luau_profile_takes_the_runtime_without_its_native_surface() {
-    let vm = tree_names("pillar-extensions", true);
+    // With its default `extension-runtime`, as the CLI's `luau` feature takes
+    // it: the contract comes with that feature.
+    let vm = tree_names("pillar-extensions", false);
     let forbidden = [
         "reqwest",
         "tokio-tungstenite",
