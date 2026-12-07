@@ -1,7 +1,8 @@
 //! Port of packages/agent/src/harness/session/jsonl/codec.ts and errors.ts
 //! (pi v0.84.3) — JSONL line encode/decode for headers and mutations.
 
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::super::state::SessionMutation;
 use super::super::types::{
@@ -79,18 +80,48 @@ pub fn invalid_file(path: &str, line: usize, cause: &JsonlDecodeError) -> Sessio
     )
 }
 
-fn parse_object(line: &str) -> Result<Value, JsonlDecodeError> {
+fn parse_object(line: &str) -> Result<Map<String, Value>, JsonlDecodeError> {
     let value: Value =
         serde_json::from_str(line).map_err(|error| JsonlDecodeError::syntax(error.to_string()))?;
-    if !value.is_object() {
-        return Err(JsonlDecodeError::schema("is not a JSON object"));
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(JsonlDecodeError::schema("is not a JSON object")),
     }
-    Ok(value)
 }
 
-fn require_string(value: Option<&Value>, field: &str) -> Result<String, JsonlDecodeError> {
+fn require_str<'a>(value: Option<&'a Value>, field: &str) -> Result<&'a str, JsonlDecodeError> {
     match value {
-        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        _ => Err(JsonlDecodeError::schema(format!("has invalid {field}"))),
+    }
+}
+
+fn take_required_string(
+    obj: &mut Map<String, Value>,
+    key: &str,
+    field: &str,
+) -> Result<String, JsonlDecodeError> {
+    match obj.remove(key) {
+        Some(Value::String(s)) => Ok(s),
+        _ => Err(JsonlDecodeError::schema(format!("has invalid {field}"))),
+    }
+}
+
+fn take_nullable_string(
+    obj: &mut Map<String, Value>,
+    key: &str,
+    field: &str,
+) -> Result<Option<String>, JsonlDecodeError> {
+    match obj.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(JsonlDecodeError::schema(format!("has invalid {field}"))),
+    }
+}
+
+fn validate_nullable_id(value: Option<&Value>, field: &str) -> Result<(), JsonlDecodeError> {
+    match value {
+        None | Some(Value::Null) | Some(Value::String(_)) => Ok(()),
         _ => Err(JsonlDecodeError::schema(format!("has invalid {field}"))),
     }
 }
@@ -119,20 +150,8 @@ fn require_timestamp(value: Option<&Value>) -> Result<u64, JsonlDecodeError> {
     }
 }
 
-fn require_nullable_id(
-    value: Option<&Value>,
-    field: &str,
-) -> Result<Option<String>, JsonlDecodeError> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        _ => Err(JsonlDecodeError::schema(format!("has invalid {field}"))),
-    }
-}
-
 fn decode_header(line: &str) -> Result<JsonlV4Header, JsonlDecodeError> {
-    let value = parse_object(line)?;
-    let obj = value.as_object().expect("checked is_object");
+    let mut obj = parse_object(line)?;
 
     if obj.get("kind").and_then(Value::as_str) != Some("header") {
         return Err(JsonlDecodeError::schema("is not a header"));
@@ -141,38 +160,34 @@ fn decode_header(line: &str) -> Result<JsonlV4Header, JsonlDecodeError> {
         return Err(JsonlDecodeError::schema("has unsupported session version"));
     }
 
-    let parent_session_id = match obj.get("parentSessionId") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err(JsonlDecodeError::schema("has invalid parentSessionId")),
-    };
-    let legacy_parent_session_path = match obj.get("legacyParentSessionPath") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => {
-            return Err(JsonlDecodeError::schema(
-                "has invalid legacyParentSessionPath",
-            ));
-        }
-    };
+    let parent_session_id = take_nullable_string(&mut obj, "parentSessionId", "parentSessionId")?;
+    let legacy_parent_session_path = take_nullable_string(
+        &mut obj,
+        "legacyParentSessionPath",
+        "legacyParentSessionPath",
+    )?;
     if parent_session_id.is_some() && legacy_parent_session_path.is_some() {
         return Err(JsonlDecodeError::schema(
             "has both parentSessionId and legacyParentSessionPath",
         ));
     }
 
-    let metadata = match obj.get("metadata") {
+    let metadata = match obj.remove("metadata") {
         None | Some(Value::Null) => None,
-        Some(v @ Value::Object(_)) => Some(v.clone()),
+        Some(v @ Value::Object(_)) => Some(v),
         Some(_) => return Err(JsonlDecodeError::schema("has invalid metadata")),
     };
+
+    let created_at = require_timestamp(obj.get("createdAt"))?;
+    let id = take_required_string(&mut obj, "id", "id")?;
+    let cwd = take_required_string(&mut obj, "cwd", "cwd")?;
 
     Ok(JsonlV4Header {
         kind: "header".to_owned(),
         version: 4,
-        id: require_string(obj.get("id"), "id")?,
-        created_at: require_timestamp(obj.get("createdAt"))?,
-        cwd: require_string(obj.get("cwd"), "cwd")?,
+        id,
+        created_at,
+        cwd,
         parent_session_id,
         legacy_parent_session_path,
         metadata,
@@ -192,59 +207,51 @@ pub fn encode_header(header: &JsonlV4Header) -> String {
     line
 }
 
-fn parse_entry_mutation(value: &Value, seq: u64) -> Result<SessionMutation, JsonlDecodeError> {
-    let obj = value.as_object().expect("checked is_object");
-
-    let lane = match obj.get("lane") {
-        None | Some(Value::Null) => None,
-        Some(_) => Some(require_string(obj.get("lane"), "lane")?),
-    };
-    let id = require_string(obj.get("id"), "id")?;
-    let kind = require_string(obj.get("type"), "entry type")?;
-    if !ENTRY_TYPES.contains(&kind.as_str()) {
+fn parse_entry_mutation(
+    mut obj: Map<String, Value>,
+    seq: u64,
+) -> Result<SessionMutation, JsonlDecodeError> {
+    let lane = take_nullable_string(&mut obj, "lane", "lane")?;
+    require_str(obj.get("id"), "id")?;
+    let kind = require_str(obj.get("type"), "entry type")?;
+    if !ENTRY_TYPES.contains(&kind) {
         return Err(JsonlDecodeError::schema(format!(
             "has unknown entry type {kind}"
         )));
     }
-    let parent_id = require_nullable_id(obj.get("parentId"), "parentId")?;
-    let timestamp = require_timestamp(obj.get("timestamp"))?;
+    validate_nullable_id(obj.get("parentId"), "parentId")?;
+    require_timestamp(obj.get("timestamp"))?;
     if kind == "custom" {
-        require_string(obj.get("customType"), "customType")?;
+        require_str(obj.get("customType"), "customType")?;
     }
 
-    // Rebuild the entry from the raw object minus the envelope fields the
-    // storage layer assigns (upstream strips kind/lane and spreads the
-    // rest). The payload deserializes from the flattened shape, which
-    // carries the `type` discriminant.
-    let mut raw = obj.clone();
-    raw.remove("kind");
-    raw.remove("lane");
-    raw.insert("id".to_owned(), Value::String(id));
-    raw.insert(
-        "parentId".to_owned(),
-        parent_id.map(Value::String).unwrap_or(Value::Null),
-    );
-    raw.insert("seq".to_owned(), Value::from(seq));
-    raw.insert("timestamp".to_owned(), Value::from(timestamp));
+    // Consume the owned JSON object directly instead of cloning it into a
+    // second Map before deserializing Entry.
+    obj.remove("kind");
+    if !obj.contains_key("parentId") {
+        obj.insert("parentId".to_owned(), Value::Null);
+    }
+    debug_assert_eq!(obj.get("seq").and_then(Value::as_u64), Some(seq));
 
-    let entry: Entry = serde_json::from_value(Value::Object(raw))
+    let entry: Entry = serde_json::from_value(Value::Object(obj))
         .map_err(|error| JsonlDecodeError::schema(error.to_string()))?;
 
     Ok(SessionMutation::Entry { lane, entry })
 }
 
-fn parse_record_mutation(value: &Value, seq: u64) -> Result<SessionMutation, JsonlDecodeError> {
-    let obj = value.as_object().expect("checked is_object");
-
-    let id = require_string(obj.get("id"), "id")?;
-    let lane = require_string(obj.get("lane"), "lane")?;
-    let kind = require_string(obj.get("type"), "record type")?;
-    if !RECORD_TYPES.contains(&kind.as_str()) {
+fn parse_record_mutation(
+    mut obj: Map<String, Value>,
+    seq: u64,
+) -> Result<SessionMutation, JsonlDecodeError> {
+    require_str(obj.get("id"), "id")?;
+    require_str(obj.get("lane"), "lane")?;
+    let kind = require_str(obj.get("type"), "record type")?;
+    if !RECORD_TYPES.contains(&kind) {
         return Err(JsonlDecodeError::schema(format!(
             "has unknown record type {kind}"
         )));
     }
-    let timestamp = require_timestamp(obj.get("timestamp"))?;
+    require_timestamp(obj.get("timestamp"))?;
 
     if kind == "operation_started" {
         let intent = obj
@@ -253,59 +260,50 @@ fn parse_record_mutation(value: &Value, seq: u64) -> Result<SessionMutation, Jso
         if !intent.is_object() {
             return Err(JsonlDecodeError::schema("has invalid intent"));
         }
-        let operation_kind = require_string(intent.get("kind"), "operation kind")?;
-        if !OPERATION_KINDS.contains(&operation_kind.as_str()) {
+        let operation_kind = require_str(intent.get("kind"), "operation kind")?;
+        if !OPERATION_KINDS.contains(&operation_kind) {
             return Err(JsonlDecodeError::schema(format!(
                 "has unknown operation kind {operation_kind}"
             )));
         }
     }
     if kind == "operation_finished" {
-        require_string(obj.get("runId"), "runId")?;
+        require_str(obj.get("runId"), "runId")?;
     }
 
-    let mut raw = obj.clone();
-    raw.remove("kind");
-    raw.insert("id".to_owned(), Value::String(id));
-    raw.insert("lane".to_owned(), Value::String(lane));
-    raw.insert("seq".to_owned(), Value::from(seq));
-    raw.insert("timestamp".to_owned(), Value::from(timestamp));
+    obj.remove("kind");
+    debug_assert_eq!(obj.get("seq").and_then(Value::as_u64), Some(seq));
 
-    let record: LaneRecord = serde_json::from_value(Value::Object(raw))
+    let record: LaneRecord = serde_json::from_value(Value::Object(obj))
         .map_err(|error| JsonlDecodeError::schema(error.to_string()))?;
 
     Ok(SessionMutation::Record { record })
 }
 
-fn parse_lane_mutation(value: &Value, seq: u64) -> Result<SessionMutation, JsonlDecodeError> {
-    let obj = value.as_object().expect("checked is_object");
-    Ok(SessionMutation::Lane {
-        seq,
-        lane: require_string(obj.get("lane"), "lane")?,
-        leaf_id: require_nullable_id(obj.get("leafId"), "leafId")?,
-    })
+fn parse_lane_mutation(
+    mut obj: Map<String, Value>,
+    seq: u64,
+) -> Result<SessionMutation, JsonlDecodeError> {
+    let lane = take_required_string(&mut obj, "lane", "lane")?;
+    let leaf_id = take_nullable_string(&mut obj, "leafId", "leafId")?;
+    Ok(SessionMutation::Lane { seq, lane, leaf_id })
 }
 
-fn parse_fact_mutation(value: &Value, seq: u64) -> Result<SessionMutation, JsonlDecodeError> {
-    let obj = value.as_object().expect("checked is_object");
+fn parse_fact_mutation(
+    mut obj: Map<String, Value>,
+    seq: u64,
+) -> Result<SessionMutation, JsonlDecodeError> {
     match obj.get("fact").and_then(Value::as_str) {
         Some("name") => {
-            let name = match obj.get("name") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.clone()),
-                Some(_) => return Err(JsonlDecodeError::schema("has invalid name")),
-            };
+            let name = take_nullable_string(&mut obj, "name", "name")?;
             Ok(SessionMutation::Name { seq, name })
         }
         Some("label") => {
-            let label = match obj.get("label") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.clone()),
-                Some(_) => return Err(JsonlDecodeError::schema("has invalid label")),
-            };
+            let label = take_nullable_string(&mut obj, "label", "label")?;
+            let target_id = take_required_string(&mut obj, "targetId", "targetId")?;
             Ok(SessionMutation::Label {
                 seq,
-                target_id: require_string(obj.get("targetId"), "targetId")?,
+                target_id,
                 label,
             })
         }
@@ -313,22 +311,191 @@ fn parse_fact_mutation(value: &Value, seq: u64) -> Result<SessionMutation, Jsonl
     }
 }
 
-fn decode_mutation(line: &str) -> Result<SessionMutation, JsonlDecodeError> {
-    let value = parse_object(line)?;
-    let obj = value.as_object().expect("checked is_object");
+#[derive(Deserialize)]
+#[serde(tag = "kind")]
+enum WireMutation {
+    #[serde(rename = "entry")]
+    Entry {
+        seq: u64,
+        #[serde(default)]
+        lane: Option<String>,
+        id: String,
+        #[serde(default, rename = "parentId")]
+        parent_id: Option<String>,
+        timestamp: u64,
+        #[serde(flatten)]
+        payload: EntryPayload,
+    },
+    #[serde(rename = "record")]
+    Record {
+        seq: u64,
+        id: String,
+        lane: String,
+        timestamp: u64,
+        #[serde(flatten)]
+        payload: RecordPayload,
+    },
+    #[serde(rename = "lane")]
+    Lane {
+        seq: u64,
+        lane: String,
+        #[serde(default, rename = "leafId")]
+        leaf_id: Option<String>,
+    },
+    #[serde(rename = "fact")]
+    Fact {
+        seq: u64,
+        #[serde(flatten)]
+        fact: WireFact,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "fact")]
+enum WireFact {
+    #[serde(rename = "name")]
+    Name {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    #[serde(rename = "label")]
+    Label {
+        #[serde(rename = "targetId")]
+        target_id: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
+}
+
+fn decode_mutation_strict(line: &str) -> Result<SessionMutation, JsonlDecodeError> {
+    let obj = parse_object(line)?;
     let seq = require_sequence(obj.get("seq"))?;
     match obj.get("kind").and_then(Value::as_str) {
-        Some("entry") => parse_entry_mutation(&value, seq),
-        Some("record") => parse_record_mutation(&value, seq),
-        Some("lane") => parse_lane_mutation(&value, seq),
-        Some("fact") => parse_fact_mutation(&value, seq),
+        Some("entry") => parse_entry_mutation(obj, seq),
+        Some("record") => parse_record_mutation(obj, seq),
+        Some("lane") => parse_lane_mutation(obj, seq),
+        Some("fact") => parse_fact_mutation(obj, seq),
         _ => Err(JsonlDecodeError::schema("has unknown mutation kind")),
     }
+}
+
+fn decode_mutation(line: &str) -> Result<SessionMutation, JsonlDecodeError> {
+    // Deserialize directly on the valid fast path to avoid building an
+    // intermediate serde_json::Value DOM tree; fall back to the strict Value
+    // validator on failure so syntax-vs-schema classification and error
+    // messages stay identical.
+    if let Ok(wire) = serde_json::from_str::<WireMutation>(line) {
+        match wire {
+            WireMutation::Entry {
+                seq,
+                lane,
+                id,
+                parent_id,
+                timestamp,
+                payload,
+            } if seq > 0 => {
+                return Ok(SessionMutation::Entry {
+                    lane,
+                    entry: Entry {
+                        id,
+                        seq,
+                        parent_id,
+                        timestamp,
+                        payload,
+                    },
+                });
+            }
+            WireMutation::Record {
+                seq,
+                id,
+                lane,
+                timestamp,
+                payload,
+            } if seq > 0 => {
+                return Ok(SessionMutation::Record {
+                    record: LaneRecord {
+                        id,
+                        seq,
+                        lane,
+                        timestamp,
+                        payload,
+                    },
+                });
+            }
+            WireMutation::Lane { seq, lane, leaf_id } if seq > 0 => {
+                return Ok(SessionMutation::Lane { seq, lane, leaf_id });
+            }
+            WireMutation::Fact { seq, fact } if seq > 0 => {
+                return Ok(match fact {
+                    WireFact::Name { name } => SessionMutation::Name { seq, name },
+                    WireFact::Label { target_id, label } => SessionMutation::Label {
+                        seq,
+                        target_id,
+                        label,
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+    decode_mutation_strict(line)
 }
 
 /// Parse a mutation line (upstream `parseMutation`).
 pub fn parse_mutation(line: &str) -> Result<SessionMutation, JsonlDecodeError> {
     decode_mutation(line)
+}
+
+#[derive(Serialize)]
+struct WireEntryLine<'a> {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lane: Option<&'a str>,
+    id: &'a str,
+    seq: u64,
+    #[serde(rename = "parentId")]
+    parent_id: Option<&'a str>,
+    timestamp: u64,
+    #[serde(flatten)]
+    payload: &'a EntryPayload,
+}
+
+#[derive(Serialize)]
+struct WireRecordLine<'a> {
+    kind: &'static str,
+    id: &'a str,
+    seq: u64,
+    lane: &'a str,
+    timestamp: u64,
+    #[serde(flatten)]
+    payload: &'a RecordPayload,
+}
+
+#[derive(Serialize)]
+struct WireLaneLine<'a> {
+    kind: &'static str,
+    seq: u64,
+    lane: &'a str,
+    #[serde(rename = "leafId")]
+    leaf_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct WireNameFactLine<'a> {
+    kind: &'static str,
+    seq: u64,
+    fact: &'static str,
+    name: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct WireLabelFactLine<'a> {
+    kind: &'static str,
+    seq: u64,
+    fact: &'static str,
+    #[serde(rename = "targetId")]
+    target_id: &'a str,
+    label: Option<&'a str>,
 }
 
 /// Serialize a mutation to a JSONL line (upstream `encodeMutation`).
@@ -338,64 +505,49 @@ pub fn parse_mutation(line: &str) -> Result<SessionMutation, JsonlDecodeError> {
 /// `{ kind: "record", ...record }`. Lane and fact lines serialize the
 /// mutation directly.
 pub fn encode_mutation(mutation: &SessionMutation) -> String {
-    let line = match mutation {
-        SessionMutation::Entry { lane, entry } => {
-            let mut value = serde_json::to_value(entry).expect("entry is serializable");
-            if let Value::Object(map) = &mut value {
-                map.insert("kind".to_owned(), Value::String("entry".to_owned()));
-                if let Some(lane) = lane {
-                    map.insert("lane".to_owned(), Value::String(lane.clone()));
-                }
-            }
-            value
-        }
-        SessionMutation::Record { record } => {
-            let mut value = serde_json::to_value(record).expect("record is serializable");
-            if let Value::Object(map) = &mut value {
-                map.insert("kind".to_owned(), Value::String("record".to_owned()));
-            }
-            value
-        }
-        SessionMutation::Lane { seq, lane, leaf_id } => {
-            let mut map = serde_json::Map::new();
-            map.insert("kind".to_owned(), Value::String("lane".to_owned()));
-            map.insert("seq".to_owned(), Value::from(*seq));
-            map.insert("lane".to_owned(), Value::String(lane.clone()));
-            map.insert(
-                "leafId".to_owned(),
-                leaf_id.clone().map(Value::String).unwrap_or(Value::Null),
-            );
-            Value::Object(map)
-        }
-        SessionMutation::Name { seq, name } => {
-            let mut map = serde_json::Map::new();
-            map.insert("kind".to_owned(), Value::String("fact".to_owned()));
-            map.insert("seq".to_owned(), Value::from(*seq));
-            map.insert("fact".to_owned(), Value::String("name".to_owned()));
-            map.insert(
-                "name".to_owned(),
-                name.clone().map(Value::String).unwrap_or(Value::Null),
-            );
-            Value::Object(map)
-        }
+    let mut line = match mutation {
+        SessionMutation::Entry { lane, entry } => serde_json::to_string(&WireEntryLine {
+            kind: "entry",
+            lane: lane.as_deref(),
+            id: &entry.id,
+            seq: entry.seq,
+            parent_id: entry.parent_id.as_deref(),
+            timestamp: entry.timestamp,
+            payload: &entry.payload,
+        }),
+        SessionMutation::Record { record } => serde_json::to_string(&WireRecordLine {
+            kind: "record",
+            id: &record.id,
+            seq: record.seq,
+            lane: &record.lane,
+            timestamp: record.timestamp,
+            payload: &record.payload,
+        }),
+        SessionMutation::Lane { seq, lane, leaf_id } => serde_json::to_string(&WireLaneLine {
+            kind: "lane",
+            seq: *seq,
+            lane,
+            leaf_id: leaf_id.as_deref(),
+        }),
+        SessionMutation::Name { seq, name } => serde_json::to_string(&WireNameFactLine {
+            kind: "fact",
+            seq: *seq,
+            fact: "name",
+            name: name.as_deref(),
+        }),
         SessionMutation::Label {
             seq,
             target_id,
             label,
-        } => {
-            let mut map = serde_json::Map::new();
-            map.insert("kind".to_owned(), Value::String("fact".to_owned()));
-            map.insert("seq".to_owned(), Value::from(*seq));
-            map.insert("fact".to_owned(), Value::String("label".to_owned()));
-            map.insert("targetId".to_owned(), Value::String(target_id.clone()));
-            map.insert(
-                "label".to_owned(),
-                label.clone().map(Value::String).unwrap_or(Value::Null),
-            );
-            Value::Object(map)
-        }
-    };
-    let mut line = serde_json::to_string(&line).expect("mutation is serializable");
+        } => serde_json::to_string(&WireLabelFactLine {
+            kind: "fact",
+            seq: *seq,
+            fact: "label",
+            target_id,
+            label: label.as_deref(),
+        }),
+    }
+    .expect("mutation is serializable");
     line.push('\n');
     line
 }
@@ -421,5 +573,104 @@ pub fn record_from_payload(id: String, lane: String, payload: RecordPayload) -> 
         lane,
         timestamp: 0,
         payload,
+    }
+}
+
+#[cfg(test)]
+mod codec_regression_tests {
+    use super::*;
+    use crate::harness::session::types::OperationIntent;
+
+    #[test]
+    fn fast_decode_and_strict_fallback_preserve_error_classification_and_fields() {
+        // seq == 0 must still fail with schema error instead of passing fast path.
+        let err = parse_mutation(
+            r#"{"kind":"lane","seq":0,"lane":"main","leafId":null}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, JsonlDecodeKind::Schema);
+        assert!(err.message.contains("seq"));
+
+        // Missing timestamp must fail with schema error even though Entry has #[serde(default)].
+        let err = parse_mutation(
+            r#"{"kind":"entry","seq":1,"id":"e1","parentId":null,"type":"thinking_level_change","thinkingLevel":"low"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, JsonlDecodeKind::Schema);
+        assert!(err.message.contains("timestamp"));
+
+        // Syntax error keeps JsonlDecodeKind::Syntax.
+        let err = parse_mutation("{not json").unwrap_err();
+        assert_eq!(err.kind, JsonlDecodeKind::Syntax);
+
+        // Non-object keeps JsonlDecodeKind::Schema.
+        let err = parse_mutation("[1,2,3]").unwrap_err();
+        assert_eq!(err.kind, JsonlDecodeKind::Schema);
+
+        // Round-trip all 5 mutation variants directly without Value DOM.
+        let cases = vec![
+            SessionMutation::Entry {
+                lane: Some("main".to_owned()),
+                entry: Entry {
+                    id: "e1".to_owned(),
+                    seq: 1,
+                    parent_id: None,
+                    timestamp: 10,
+                    payload: EntryPayload::ThinkingLevelChange {
+                        thinking_level: "high".to_owned(),
+                    },
+                },
+            },
+            SessionMutation::Entry {
+                lane: None,
+                entry: Entry {
+                    id: "e2".to_owned(),
+                    seq: 2,
+                    parent_id: Some("e1".to_owned()),
+                    timestamp: 20,
+                    payload: EntryPayload::Custom {
+                        custom_type: "meta".to_owned(),
+                        data: Some(serde_json::json!({ "k": 1 })),
+                    },
+                },
+            },
+            SessionMutation::Record {
+                record: LaneRecord {
+                    id: "r1".to_owned(),
+                    seq: 3,
+                    lane: "main".to_owned(),
+                    timestamp: 30,
+                    payload: RecordPayload::OperationStarted {
+                        source_leaf_id: Some("e2".to_owned()),
+                        intent: OperationIntent::Run {
+                            original_prompt: vec![],
+                            initial_messages: vec![],
+                            system_prompt_override: None,
+                            resume_data: None,
+                        },
+                    },
+                },
+            },
+            SessionMutation::Lane {
+                seq: 4,
+                lane: "alt".to_owned(),
+                leaf_id: Some("e2".to_owned()),
+            },
+            SessionMutation::Name {
+                seq: 5,
+                name: Some("session-title".to_owned()),
+            },
+            SessionMutation::Label {
+                seq: 6,
+                target_id: "e2".to_owned(),
+                label: None,
+            },
+        ];
+        for case in cases {
+            let line = encode_mutation(&case);
+            assert!(line.ends_with('\n'));
+            let parsed = parse_mutation(line.trim_end()).unwrap();
+            assert_eq!(encode_mutation(&parsed), line);
+        }
     }
 }

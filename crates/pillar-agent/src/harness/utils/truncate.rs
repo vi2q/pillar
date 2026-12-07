@@ -125,6 +125,32 @@ fn no_truncation(
     }
 }
 
+fn count_newlines(bytes: &[u8]) -> usize {
+    let mut total = 0usize;
+    // Chunked u8 accumulation lets LLVM auto-vectorize newline counting without overflow.
+    let (chunks, rem) = bytes.as_chunks::<64>();
+    for chunk in chunks {
+        let mut acc = 0u8;
+        for &b in chunk {
+            acc += u8::from(b == b'\n');
+        }
+        total += acc as usize;
+    }
+    for &b in rem {
+        total += usize::from(b == b'\n');
+    }
+    total
+}
+
+fn count_lines_without_alloc(content: &str) -> (&str, usize) {
+    if content.is_empty() {
+        return ("", 0);
+    }
+    let body = content.strip_suffix('\n').unwrap_or(content);
+    let total_lines = count_newlines(body.as_bytes()) + 1;
+    (body, total_lines)
+}
+
 /// Truncate content from the head (keep first N lines/bytes).
 /// Suitable for file reads where you want to see the beginning.
 ///
@@ -134,16 +160,14 @@ pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationRes
     let (max_lines, max_bytes) = options.resolve();
 
     let total_bytes = utf8_byte_length(content);
-    let lines = lines_for_count(content);
-    let total_lines = lines.len();
+    let (body, total_lines) = count_lines_without_alloc(content);
 
     if total_lines <= max_lines && total_bytes <= max_bytes {
         return no_truncation(content, total_lines, total_bytes, max_lines, max_bytes);
     }
 
-    // Check if the first line alone exceeds the byte limit.
-    let first_line_bytes = utf8_byte_length(lines[0]);
-    if first_line_bytes > max_bytes {
+    let first_line = body.split('\n').next().unwrap_or("");
+    if first_line.len() > max_bytes {
         return TruncationResult {
             content: String::new(),
             truncated: true,
@@ -159,28 +183,29 @@ pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationRes
         };
     }
 
-    // Collect complete lines that fit.
-    let mut output_lines: Vec<&str> = Vec::new();
-    let mut output_bytes_count = 0usize;
+    let mut kept_lines = 0usize;
+    let mut kept_bytes = 0usize;
     let mut truncated_by = TruncatedBy::Lines;
 
-    for (i, &line) in lines.iter().enumerate().take(max_lines) {
-        let line_bytes = utf8_byte_length(line) + if i > 0 { 1 } else { 0 }; // +1 for newline
-        if output_bytes_count + line_bytes > max_bytes {
+    for line in body.split('\n').take(max_lines) {
+        let line_bytes = line.len() + usize::from(kept_lines > 0);
+        if kept_bytes + line_bytes > max_bytes {
             truncated_by = TruncatedBy::Bytes;
             break;
         }
-        output_lines.push(line);
-        output_bytes_count += line_bytes;
+        kept_lines += 1;
+        kept_bytes += line_bytes;
     }
 
-    // If we exited due to the line limit.
-    if output_lines.len() >= max_lines && output_bytes_count <= max_bytes {
+    if kept_lines >= max_lines && kept_bytes <= max_bytes {
         truncated_by = TruncatedBy::Lines;
     }
 
-    let output_content = output_lines.join("\n");
-    let final_output_bytes = utf8_byte_length(&output_content);
+    let output_content = if kept_lines == 0 {
+        String::new()
+    } else {
+        body[..kept_bytes].to_owned()
+    };
 
     TruncationResult {
         content: output_content,
@@ -188,8 +213,8 @@ pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationRes
         truncated_by: Some(truncated_by),
         total_lines,
         total_bytes,
-        output_lines: output_lines.len(),
-        output_bytes: final_output_bytes,
+        output_lines: kept_lines,
+        output_bytes: kept_bytes,
         last_line_partial: false,
         first_line_exceeds_limit: false,
         max_lines,
@@ -228,50 +253,48 @@ pub fn truncate_tail(content: &str, options: TruncationOptions) -> TruncationRes
     let (max_lines, max_bytes) = options.resolve();
 
     let total_bytes = utf8_byte_length(content);
-    let lines = lines_for_count(content);
-    let total_lines = lines.len();
+    let (body, total_lines) = count_lines_without_alloc(content);
 
     if total_lines <= max_lines && total_bytes <= max_bytes {
         return no_truncation(content, total_lines, total_bytes, max_lines, max_bytes);
     }
 
-    // Work backwards from the end.
-    let mut output_lines: Vec<String> = Vec::new();
-    let mut output_bytes_count = 0usize;
+    let mut kept_lines = 0usize;
+    let mut kept_bytes = 0usize;
     let mut truncated_by = TruncatedBy::Lines;
-    let mut last_line_partial = false;
+    let mut partial_last_line: Option<String> = None;
 
-    for i in (0..lines.len()).rev() {
-        if output_lines.len() >= max_lines {
+    for line in body.rsplit('\n') {
+        if kept_lines >= max_lines {
             break;
         }
-        let line = lines[i];
-        let line_bytes = utf8_byte_length(line) + if !output_lines.is_empty() { 1 } else { 0 };
-
-        if output_bytes_count + line_bytes > max_bytes {
+        let line_bytes = line.len() + usize::from(kept_lines > 0);
+        if kept_bytes + line_bytes > max_bytes {
             truncated_by = TruncatedBy::Bytes;
-            // Edge case: if we haven't added ANY lines yet and this line
-            // exceeds max_bytes, take the end of the line (partial).
-            if output_lines.is_empty() {
+            if kept_lines == 0 {
                 let truncated_line = truncate_string_to_bytes_from_end(line, max_bytes);
-                output_bytes_count = utf8_byte_length(&truncated_line);
-                output_lines.insert(0, truncated_line);
-                last_line_partial = true;
+                kept_bytes = truncated_line.len();
+                kept_lines = 1;
+                partial_last_line = Some(truncated_line);
             }
             break;
         }
-
-        output_lines.insert(0, line.to_owned());
-        output_bytes_count += line_bytes;
+        kept_lines += 1;
+        kept_bytes += line_bytes;
     }
 
-    // If we exited due to the line limit.
-    if output_lines.len() >= max_lines && output_bytes_count <= max_bytes {
+    if kept_lines >= max_lines && kept_bytes <= max_bytes {
         truncated_by = TruncatedBy::Lines;
     }
 
-    let output_content = output_lines.join("\n");
-    let final_output_bytes = utf8_byte_length(&output_content);
+    let last_line_partial = partial_last_line.is_some();
+    let output_content = if let Some(partial) = partial_last_line {
+        partial
+    } else if kept_lines == 0 {
+        String::new()
+    } else {
+        body[body.len() - kept_bytes..].to_owned()
+    };
 
     TruncationResult {
         content: output_content,
@@ -279,8 +302,8 @@ pub fn truncate_tail(content: &str, options: TruncationOptions) -> TruncationRes
         truncated_by: Some(truncated_by),
         total_lines,
         total_bytes,
-        output_lines: output_lines.len(),
-        output_bytes: final_output_bytes,
+        output_lines: kept_lines,
+        output_bytes: kept_bytes,
         last_line_partial,
         first_line_exceeds_limit: false,
         max_lines,
@@ -327,5 +350,52 @@ mod tests {
         assert_eq!(head.output_lines, 3);
         assert!(!tail.truncated);
         assert_eq!(tail.total_lines, 3);
+    }
+
+    #[test]
+    fn truncate_head_and_tail_edge_cases_match_slice_boundaries() {
+        // Empty and blank-line inputs.
+        for content in ["", "\n", "a\n\n", "a\nb\nc\n", "a\nb\nc", "日本語長い行12345"] {
+            for max_lines in [0, 1, 2, 5] {
+                for max_bytes in [0, 3, 5, 100] {
+                    let opts = TruncationOptions {
+                        max_lines: Some(max_lines),
+                        max_bytes: Some(max_bytes),
+                    };
+                    let tail = truncate_tail(content, opts);
+                    assert_eq!(tail.output_bytes, tail.content.len());
+                    assert!(tail.output_bytes <= max_bytes || (!tail.truncated && tail.output_bytes == content.len()));
+                    let head = truncate_head(content, opts);
+                    assert_eq!(head.output_bytes, head.content.len());
+                    assert!(head.output_bytes <= max_bytes || (!head.truncated && head.output_bytes == content.len()));
+                }
+            }
+        }
+
+        // Multi-line blank tail preserves exact newline separator.
+        let blank_tail = truncate_tail(
+            "a\n\n\n",
+            TruncationOptions {
+                max_lines: Some(2),
+                max_bytes: Some(100),
+            },
+        );
+        assert!(blank_tail.truncated);
+        assert_eq!(blank_tail.total_lines, 3);
+        assert_eq!(blank_tail.output_lines, 2);
+        assert_eq!(blank_tail.content, "\n");
+
+        // Chunk boundary newline count (> 64 bytes with remainder).
+        let many_lines = "x\n".repeat(150);
+        let res = truncate_tail(
+            &many_lines,
+            TruncationOptions {
+                max_lines: Some(3),
+                max_bytes: Some(1000),
+            },
+        );
+        assert_eq!(res.total_lines, 150);
+        assert_eq!(res.output_lines, 3);
+        assert_eq!(res.content, "x\nx\nx");
     }
 }

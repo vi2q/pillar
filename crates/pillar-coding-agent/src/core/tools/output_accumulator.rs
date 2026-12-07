@@ -5,7 +5,7 @@
 //! full output needs preserving.
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use crate::core::truncate::{
@@ -53,7 +53,7 @@ pub struct OutputAccumulator {
     finished: bool,
 
     temp_file_path: Option<PathBuf>,
-    temp_file: Option<fs::File>,
+    temp_file: Option<BufWriter<fs::File>>,
 }
 
 impl Default for OutputAccumulator {
@@ -117,6 +117,9 @@ impl OutputAccumulator {
         if self.should_use_temp_file() {
             self.ensure_temp_file();
         }
+        if let Some(file) = self.temp_file.as_mut() {
+            let _ = file.flush();
+        }
     }
 
     /// Take a display snapshot (upstream `snapshot`): the decoded tail is
@@ -124,7 +127,7 @@ impl OutputAccumulator {
     /// `persist_if_truncated` the temp file is created when truncated.
     pub fn snapshot(&mut self, persist_if_truncated: bool) -> OutputSnapshot {
         let tail_truncation = truncate_tail(
-            &self.get_snapshot_text(),
+            self.get_snapshot_text(),
             TruncationOptions {
                 max_lines: Some(self.max_lines),
                 max_bytes: Some(self.max_bytes),
@@ -155,6 +158,9 @@ impl OutputAccumulator {
 
         if persist_if_truncated && truncation.truncated {
             self.ensure_temp_file();
+            if let Some(file) = self.temp_file.as_mut() {
+                let _ = file.flush();
+            }
         }
 
         OutputSnapshot {
@@ -189,7 +195,21 @@ impl OutputAccumulator {
             self.trim_tail();
         }
 
-        let newlines = text.matches('\n').count();
+        let newlines = {
+            let (chunks, rem) = text.as_bytes().as_chunks::<64>();
+            let mut total = 0usize;
+            for chunk in chunks {
+                let mut acc = 0u8;
+                for &b in chunk {
+                    acc += u8::from(b == b'\n');
+                }
+                total += acc as usize;
+            }
+            for &b in rem {
+                total += usize::from(b == b'\n');
+            }
+            total
+        };
         if newlines == 0 {
             self.current_line_bytes += bytes;
             self.has_open_line = true;
@@ -218,17 +238,19 @@ impl OutputAccumulator {
         } else {
             buffer[start - 1] == 0x0a
         };
-        self.tail_text = String::from_utf8_lossy(&buffer[start..]).to_string();
+        // `tail_text` is already valid UTF-8 and `start` is a char boundary;
+        // draining in place avoids UTF-8 re-validation and heap reallocation.
+        self.tail_text.drain(..start);
         self.tail_bytes = self.tail_text.len();
     }
 
-    fn get_snapshot_text(&self) -> String {
+    fn get_snapshot_text(&self) -> &str {
         if self.tail_starts_at_line_boundary {
-            return self.tail_text.clone();
+            return &self.tail_text;
         }
         match self.tail_text.find('\n') {
-            Some(first_newline) => self.tail_text[first_newline + 1..].to_string(),
-            None => self.tail_text.clone(),
+            Some(first_newline) => &self.tail_text[first_newline + 1..],
+            None => &self.tail_text,
         }
     }
 
@@ -244,14 +266,48 @@ impl OutputAccumulator {
         }
         let path = default_temp_file_path(&self.temp_file_prefix);
         if let Ok(file) = fs::File::create(&path) {
-            self.temp_file_path = Some(path);
-            self.temp_file = Some(file);
-            if let Some(file) = self.temp_file.as_mut() {
-                for chunk in &self.raw_chunks {
-                    let _ = file.write_all(chunk);
-                }
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            for chunk in &self.raw_chunks {
+                let _ = writer.write_all(chunk);
             }
+            self.temp_file_path = Some(path);
+            self.temp_file = Some(writer);
             self.raw_chunks = Vec::new();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_trim_and_buffered_spill_preserve_multibyte_utf8_and_flush_on_snapshot() {
+        let mut acc = OutputAccumulator::new(OutputAccumulatorOptions {
+            max_lines: Some(2000),
+            max_bytes: Some(128),
+            temp_file_prefix: Some(format!("pillar-r19-17-{}", std::process::id())),
+        });
+        let mut expected = Vec::new();
+        for i in 0..80 {
+            let line = format!("行{i:03} 日本語データ payload\n");
+            expected.extend_from_slice(line.as_bytes());
+            acc.append(line.as_bytes());
+            if i % 10 == 9 {
+                let snap = acc.snapshot(false);
+                assert!(snap.content.len() <= 128);
+            }
+        }
+        acc.finish();
+        // Temp file must be flushed and readable immediately after finish/snapshot(true),
+        // even before close_temp_file() is called.
+        let snap = acc.snapshot(true);
+        assert!(snap.truncation.truncated);
+        assert_eq!(snap.truncation.total_lines, 80);
+        let path = snap.full_output_path.expect("spilled temp file");
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(on_disk, expected);
+        acc.close_temp_file();
+        let _ = std::fs::remove_file(path);
     }
 }
