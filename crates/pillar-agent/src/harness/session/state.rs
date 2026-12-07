@@ -4,7 +4,9 @@
 //! validation, id uniqueness, lane leaf tracking, open-operation tracking,
 //! stats accumulation, and the durable log.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::iter::Rev;
+use std::slice::Iter;
 
 use super::types::{
     BranchBounds, Entry, EntryOrder, EntryQuery, ForkOptions, ForkPosition, LanePointer,
@@ -64,14 +66,65 @@ fn assert_valid_cursor(_after_seq: Option<u64>) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn ordered<'a, T>(
-    items: &'a [T],
-    order: Option<EntryOrder>,
-) -> Box<dyn Iterator<Item = &'a T> + 'a> {
+enum OrderedIter<'a, T> {
+    Forward(Iter<'a, T>),
+    Reverse(Rev<Iter<'a, T>>),
+}
+
+impl<'a, T> Iterator for OrderedIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Forward(iter) => iter.next(),
+            Self::Reverse(iter) => iter.next(),
+        }
+    }
+}
+
+fn ordered<'a, T>(items: &'a [T], order: Option<EntryOrder>) -> OrderedIter<'a, T> {
     if order == Some(EntryOrder::OldestFirst) {
-        Box::new(items.iter())
+        OrderedIter::Forward(items.iter())
     } else {
-        Box::new(items.iter().rev())
+        OrderedIter::Reverse(items.iter().rev())
+    }
+}
+
+#[derive(Debug)]
+enum StoredLogItem {
+    Entry {
+        seq: u64,
+        entry_index: usize,
+    },
+    Record {
+        seq: u64,
+        record_index: usize,
+    },
+    Lane {
+        seq: u64,
+        lane: String,
+        leaf_id: Option<String>,
+    },
+    Name {
+        seq: u64,
+        name: Option<String>,
+    },
+    Label {
+        seq: u64,
+        target_id: String,
+        label: Option<String>,
+    },
+}
+
+impl StoredLogItem {
+    fn seq(&self) -> u64 {
+        match self {
+            Self::Entry { seq, .. }
+            | Self::Record { seq, .. }
+            | Self::Lane { seq, .. }
+            | Self::Name { seq, .. }
+            | Self::Label { seq, .. } => *seq,
+        }
     }
 }
 
@@ -79,17 +132,16 @@ fn ordered<'a, T>(
 #[derive(Debug, Default)]
 pub struct SessionState {
     sequence: u64,
-    used_ids: BTreeSet<String>,
+    record_ids: HashSet<String>,
     entries: Vec<Entry>,
-    entries_by_id: BTreeMap<String, Entry>,
+    entries_by_id: HashMap<String, usize>,
     records: Vec<LaneRecord>,
-    /// lane -> (record id -> operation_started record), insertion ordered
-    /// via the records vec ordering.
+    /// lane -> open operation record ids, insertion ordered via `records`.
     open_operations_by_lane: BTreeMap<String, Vec<String>>,
-    open_operations_by_id: BTreeMap<String, LaneRecord>,
+    open_operations_by_id: HashMap<String, usize>,
     /// lane name -> leaf entry id; `main` always exists.
     lanes: BTreeMap<String, Option<String>>,
-    log: Vec<LogItem>,
+    log: Vec<StoredLogItem>,
     stats: SessionStats,
     name: Option<String>,
     labels: BTreeMap<String, String>,
@@ -150,8 +202,12 @@ impl SessionState {
         Ok(())
     }
 
+    fn is_used_id(&self, id: &str) -> bool {
+        self.entries_by_id.contains_key(id) || self.record_ids.contains(id)
+    }
+
     pub fn validate_unused_id(&self, id: &str) -> Result<(), SessionError> {
-        if self.used_ids.contains(id) {
+        if self.is_used_id(id) {
             return Err(SessionError::new(
                 SessionErrorCode::AlreadyExists,
                 format!("Session id already exists: {id}"),
@@ -176,7 +232,7 @@ impl SessionState {
 
         match mutation {
             SessionMutation::Entry { lane, entry } => {
-                if self.used_ids.contains(&entry.id) {
+                if self.is_used_id(&entry.id) {
                     return Err(invalid(&format!("contains duplicate id {}", entry.id)));
                 }
                 if let Some(lane) = &lane {
@@ -194,34 +250,41 @@ impl SessionState {
                     return Err(invalid(&format!("references missing parent {parent_id}")));
                 }
                 self.sequence = seq;
-                self.used_ids.insert(entry.id.clone());
                 if matches!(entry.payload, super::types::EntryPayload::Message { .. }) {
                     self.stats.message_count += 1;
                 }
-                self.entries_by_id.insert(entry.id.clone(), entry.clone());
-                self.entries.push(entry.clone());
-                if let Some(lane) = &lane {
-                    self.lanes.insert(lane.clone(), Some(entry.id.clone()));
+                let entry_index = self.entries.len();
+                if let Some(lane) = lane {
+                    if let Some(slot) = self.lanes.get_mut(&lane) {
+                        *slot = Some(entry.id.clone());
+                    } else {
+                        self.lanes.insert(lane, Some(entry.id.clone()));
+                    }
                 }
-                self.log.push(LogItem::Entry { seq, entry });
+                self.entries_by_id.insert(entry.id.clone(), entry_index);
+                self.entries.push(entry);
+                self.log.push(StoredLogItem::Entry { seq, entry_index });
             }
             SessionMutation::Record { record } => {
                 if !self.lanes.contains_key(&record.lane) {
                     return Err(invalid(&format!("references missing lane {}", record.lane)));
                 }
-                if self.used_ids.contains(&record.id) {
+                if self.is_used_id(&record.id) {
                     return Err(invalid(&format!("contains duplicate id {}", record.id)));
                 }
                 self.sequence = seq;
-                self.used_ids.insert(record.id.clone());
+                let record_index = self.records.len();
+                self.record_ids.insert(record.id.clone());
                 match &record.payload {
                     RecordPayload::OperationStarted { .. } => {
-                        self.open_operations_by_lane
-                            .entry(record.lane.clone())
-                            .or_default()
-                            .push(record.id.clone());
+                        if let Some(open_ids) = self.open_operations_by_lane.get_mut(&record.lane) {
+                            open_ids.push(record.id.clone());
+                        } else {
+                            self.open_operations_by_lane
+                                .insert(record.lane.clone(), vec![record.id.clone()]);
+                        }
                         self.open_operations_by_id
-                            .insert(record.id.clone(), record.clone());
+                            .insert(record.id.clone(), record_index);
                     }
                     RecordPayload::OperationFinished { run_id, .. } => {
                         if let Some(open_ids) = self.open_operations_by_lane.get_mut(&record.lane) {
@@ -231,14 +294,14 @@ impl SessionState {
                     }
                     _ => {}
                 }
-                self.records.push(record.clone());
                 if let RecordPayload::UsageRecord { usage, .. } = &record.payload {
                     self.stats.cached_tokens += usage.cache_read as f64;
                     self.stats.uncached_tokens += (usage.input + usage.cache_write) as f64;
                     self.stats.total_tokens += usage.total_tokens as f64;
                     self.stats.cost_total += usage.cost.total;
                 }
-                self.log.push(LogItem::Record { seq, record });
+                self.records.push(record);
+                self.log.push(StoredLogItem::Record { seq, record_index });
             }
             SessionMutation::Lane { seq, lane, leaf_id } => {
                 if let Some(leaf_id) = &leaf_id
@@ -250,12 +313,12 @@ impl SessionState {
                 }
                 self.sequence = seq;
                 self.lanes.insert(lane.clone(), leaf_id.clone());
-                self.log.push(LogItem::Lane { seq, lane, leaf_id });
+                self.log.push(StoredLogItem::Lane { seq, lane, leaf_id });
             }
             SessionMutation::Name { seq, name } => {
                 self.sequence = seq;
                 self.name = name.clone();
-                self.log.push(LogItem::Name { seq, name });
+                self.log.push(StoredLogItem::Name { seq, name });
             }
             SessionMutation::Label {
                 seq,
@@ -276,7 +339,7 @@ impl SessionState {
                         self.labels.remove(&target_id);
                     }
                 }
-                self.log.push(LogItem::Label {
+                self.log.push(StoredLogItem::Label {
                     seq,
                     target_id,
                     label,
@@ -287,7 +350,9 @@ impl SessionState {
     }
 
     pub fn get_entry(&self, id: &str) -> Option<&Entry> {
-        self.entries_by_id.get(id)
+        self.entries_by_id
+            .get(id)
+            .map(|&index| &self.entries[index])
     }
 
     pub fn find_entries(&self, query: &EntryQuery) -> Result<Vec<Entry>, SessionError> {
@@ -317,7 +382,7 @@ impl SessionState {
         let mut results = Vec::new();
         let path = self.walk_to_root(Some(start), bounds)?;
         if query.order == Some(EntryOrder::OldestFirst) {
-            for entry in path.iter().rev() {
+            for &entry in path.iter().rev() {
                 let reached_bound = Some(&entry.id) == bounds.stop_at_id.as_ref()
                     || Some(entry.kind()) == bounds.stop_at_kind.as_deref();
                 if self.matches_entry_query(entry, query) {
@@ -328,7 +393,7 @@ impl SessionState {
                 }
             }
         } else {
-            for entry in &path {
+            for &entry in &path {
                 if self.matches_entry_query(entry, query) {
                     results.push(entry.clone());
                 }
@@ -356,6 +421,15 @@ impl SessionState {
         Ok(results)
     }
 
+    /// Most recent unfinished operation id on `lane`, without cloning the record.
+    pub fn latest_open_operation_id(&self, lane: &str) -> Option<&str> {
+        let open_ids = self.open_operations_by_lane.get(lane)?;
+        open_ids
+            .iter()
+            .rev()
+            .find_map(|id| self.open_operations_by_id.get(id).map(|_| id.as_str()))
+    }
+
     /// Unfinished operation starts, newest first (upstream
     /// `findOpenOperations`).
     pub fn find_open_operations(
@@ -364,19 +438,17 @@ impl SessionState {
         limit: Option<usize>,
     ) -> Result<Vec<LaneRecord>, SessionError> {
         assert_valid_limit(limit)?;
-        let open_ids = self.open_operations_by_lane.get(lane);
-        let Some(open_ids) = open_ids else {
+        let Some(open_ids) = self.open_operations_by_lane.get(lane) else {
             return Ok(Vec::new());
         };
-        let open_operations = open_ids
+        let iter = open_ids
             .iter()
             .rev()
             .filter_map(|id| self.open_operations_by_id.get(id))
-            .cloned()
-            .collect::<Vec<_>>();
+            .map(|&index| &self.records[index]);
         Ok(match limit {
-            Some(limit) => open_operations.into_iter().take(limit).collect(),
-            None => open_operations,
+            Some(limit) => iter.take(limit).cloned().collect(),
+            None => iter.cloned().collect(),
         })
     }
 
@@ -387,17 +459,42 @@ impl SessionState {
     ) -> Result<Vec<LogItem>, SessionError> {
         assert_valid_limit(limit)?;
         assert_valid_cursor(after_seq)?;
-        let mut results = Vec::new();
-        for item in &self.log {
-            if let Some(after_seq) = after_seq
-                && item.seq() <= after_seq
-            {
-                continue;
-            }
-            results.push(item.clone());
-            if results.len() == limit.unwrap_or(usize::MAX) {
-                break;
-            }
+        let start = match after_seq {
+            Some(after_seq) => self.log.partition_point(|item| item.seq() <= after_seq),
+            None => 0,
+        };
+        let remaining = &self.log[start..];
+        let count = limit.map_or(remaining.len(), |limit| remaining.len().min(limit));
+        let mut results = Vec::with_capacity(count);
+        for item in &remaining[..count] {
+            results.push(match item {
+                StoredLogItem::Entry { seq, entry_index } => LogItem::Entry {
+                    seq: *seq,
+                    entry: self.entries[*entry_index].clone(),
+                },
+                StoredLogItem::Record { seq, record_index } => LogItem::Record {
+                    seq: *seq,
+                    record: self.records[*record_index].clone(),
+                },
+                StoredLogItem::Lane { seq, lane, leaf_id } => LogItem::Lane {
+                    seq: *seq,
+                    lane: lane.clone(),
+                    leaf_id: leaf_id.clone(),
+                },
+                StoredLogItem::Name { seq, name } => LogItem::Name {
+                    seq: *seq,
+                    name: name.clone(),
+                },
+                StoredLogItem::Label {
+                    seq,
+                    target_id,
+                    label,
+                } => LogItem::Label {
+                    seq: *seq,
+                    target_id: target_id.clone(),
+                    label: label.clone(),
+                },
+            });
         }
         Ok(results)
     }
@@ -420,14 +517,8 @@ impl SessionState {
         &self,
         options: &ForkOptions,
     ) -> Result<Vec<SessionMutation>, SessionError> {
-        let (copied_entries, fork_lanes): (Vec<Entry>, Vec<LanePointer>) = match options {
-            ForkOptions::Tree => {
-                let query = EntryQuery {
-                    order: Some(EntryOrder::OldestFirst),
-                    ..Default::default()
-                };
-                (self.find_entries(&query)?, self.get_lanes())
-            }
+        let (copied_entries, fork_lanes): (Vec<&Entry>, Vec<LanePointer>) = match options {
+            ForkOptions::Tree => (self.entries.iter().collect(), self.get_lanes()),
             ForkOptions::Branch { entry_id, position } => {
                 let selected_entry_id = entry_id.clone().unwrap_or_else(|| {
                     self.require_lane("main").ok().flatten().unwrap_or_default()
@@ -461,11 +552,10 @@ impl SessionState {
                 let target_id = target_id.filter(|id| !id.is_empty());
                 let copied = match &target_id {
                     Some(target_id) => {
-                        let query = EntryQuery {
-                            order: Some(EntryOrder::OldestFirst),
-                            ..Default::default()
-                        };
-                        self.find_entries_on_branch(target_id, &query, &BranchBounds::default())?
+                        let mut path =
+                            self.walk_to_root(Some(target_id), &BranchBounds::default())?;
+                        path.reverse();
+                        path
                     }
                     None => Vec::new(),
                 };
@@ -479,14 +569,17 @@ impl SessionState {
             }
         };
 
-        let mut mutations = Vec::new();
+        let mut mutations = Vec::with_capacity(
+            copied_entries.len() + fork_lanes.len() + usize::from(self.name.is_some()),
+        );
         let mut sequence = 1u64;
-        for mut source_entry in copied_entries.iter().cloned() {
-            source_entry.seq = sequence;
+        for &source_entry in &copied_entries {
+            let mut cloned = source_entry.clone();
+            cloned.seq = sequence;
             sequence += 1;
             mutations.push(SessionMutation::Entry {
                 lane: None,
-                entry: source_entry,
+                entry: cloned,
             });
         }
         for pointer in fork_lanes {
@@ -504,14 +597,16 @@ impl SessionState {
             });
             sequence += 1;
         }
-        for entry in &copied_entries {
-            if let Some(label) = self.labels.get(&entry.id) {
-                mutations.push(SessionMutation::Label {
-                    seq: sequence,
-                    target_id: entry.id.clone(),
-                    label: Some(label.clone()),
-                });
-                sequence += 1;
+        if !self.labels.is_empty() {
+            for &entry in &copied_entries {
+                if let Some(label) = self.labels.get(&entry.id) {
+                    mutations.push(SessionMutation::Label {
+                        seq: sequence,
+                        target_id: entry.id.clone(),
+                        label: Some(label.clone()),
+                    });
+                    sequence += 1;
+                }
             }
         }
         Ok(mutations)
@@ -519,16 +614,16 @@ impl SessionState {
 
     /// Walk from `start` toward the root (upstream `walkToRoot`). Returns
     /// entries leaf-first.
-    fn walk_to_root(
-        &self,
+    fn walk_to_root<'a>(
+        &'a self,
         start: Option<&str>,
         bounds: &BranchBounds,
-    ) -> Result<Vec<Entry>, SessionError> {
+    ) -> Result<Vec<&'a Entry>, SessionError> {
         let Some(start) = start else {
             return Ok(Vec::new());
         };
-        let mut visited = BTreeSet::new();
-        let mut current = self.entries_by_id.get(start).cloned().ok_or_else(|| {
+        let mut visited: HashSet<&'a str> = HashSet::new();
+        let mut current = self.get_entry(start).ok_or_else(|| {
             SessionError::new(
                 SessionErrorCode::NotFound,
                 format!("Entry not found: {start}"),
@@ -536,22 +631,24 @@ impl SessionState {
         })?;
         let mut path = Vec::new();
         while !current.id.is_empty() {
-            if visited.contains(&current.id) {
+            if !visited.insert(current.id.as_str()) {
                 return Err(SessionError::new(
                     SessionErrorCode::InvalidEntry,
                     format!("Session branch contains a cycle at {}", current.id),
                 ));
             }
-            visited.insert(current.id.clone());
             let stop = Some(&current.id) == bounds.stop_at_id.as_ref()
                 || Some(current.kind()) == bounds.stop_at_kind.as_deref()
                 || current.parent_id.is_none();
-            path.push(current.clone());
+            path.push(current);
             if stop {
                 break;
             }
-            let parent_id = current.parent_id.clone().expect("non-root has parent");
-            current = self.entries_by_id.get(&parent_id).cloned().ok_or_else(|| {
+            let parent_id = current
+                .parent_id
+                .as_deref()
+                .expect("non-root has parent");
+            current = self.get_entry(parent_id).ok_or_else(|| {
                 SessionError::new(
                     SessionErrorCode::InvalidEntry,
                     format!("Entry not found: {parent_id}"),
@@ -658,4 +755,123 @@ fn intent_kind_str(intent: &super::types::OperationIntent) -> &'static str {
 #[allow(dead_code)]
 fn _outcome_witness(outcome: OperationOutcome) -> OperationOutcome {
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::session::types::{EntryPayload, OperationIntent, RecordPayload};
+    use crate::types::AgentMessage;
+    use pillar_ai::types::{Content, Message, UserContent};
+
+    fn custom_entry(id: &str, seq: u64, parent_id: Option<&str>) -> Entry {
+        Entry {
+            id: id.to_owned(),
+            seq,
+            parent_id: parent_id.map(str::to_owned),
+            timestamp: seq,
+            payload: EntryPayload::Custom {
+                custom_type: "note".to_owned(),
+                data: Some(serde_json::json!({ "seq": seq })),
+            },
+        }
+    }
+
+    fn message_entry(id: &str, seq: u64, parent_id: Option<&str>, text: &str) -> Entry {
+        Entry {
+            id: id.to_owned(),
+            seq,
+            parent_id: parent_id.map(str::to_owned),
+            timestamp: seq,
+            payload: EntryPayload::Message {
+                message: AgentMessage::Message(Message::User {
+                    content: UserContent::Blocks(vec![Content::text(text)]),
+                    timestamp: seq,
+                }),
+                terminate: false,
+            },
+        }
+    }
+
+    #[test]
+    fn ids_are_unique_across_entries_and_records_and_log_cursors_match() {
+        let mut state = SessionState::new();
+        state
+            .apply_mutation(SessionMutation::Entry {
+                lane: Some("main".to_owned()),
+                entry: message_entry("e1", 1, None, "hello"),
+            })
+            .unwrap();
+        state
+            .apply_mutation(SessionMutation::Record {
+                record: LaneRecord {
+                    id: "r1".to_owned(),
+                    seq: 2,
+                    lane: "main".to_owned(),
+                    timestamp: 2,
+                    payload: RecordPayload::OperationStarted {
+                        source_leaf_id: Some("e1".to_owned()),
+                        intent: OperationIntent::Run {
+                            original_prompt: Vec::new(),
+                            initial_messages: Vec::new(),
+                            system_prompt_override: None,
+                            resume_data: None,
+                        },
+                    },
+                },
+            })
+            .unwrap();
+        state
+            .apply_mutation(SessionMutation::Label {
+                seq: 3,
+                target_id: "e1".to_owned(),
+                label: Some("bookmark".to_owned()),
+            })
+            .unwrap();
+
+        assert!(state.validate_unused_id("e1").is_err());
+        assert!(state.validate_unused_id("r1").is_err());
+        assert!(state.validate_unused_id("fresh").is_ok());
+
+        // Cross-namespace duplicate ids must be rejected in both directions.
+        let dup_record = state.apply_mutation(SessionMutation::Record {
+            record: LaneRecord {
+                id: "e1".to_owned(),
+                seq: 4,
+                lane: "main".to_owned(),
+                timestamp: 4,
+                payload: RecordPayload::AbortRequested {
+                    run_id: "r1".to_owned(),
+                },
+            },
+        });
+        assert!(dup_record.is_err());
+        let dup_entry = state.apply_mutation(SessionMutation::Entry {
+            lane: Some("main".to_owned()),
+            entry: custom_entry("r1", 4, Some("e1")),
+        });
+        assert!(dup_entry.is_err());
+
+        assert_eq!(state.latest_open_operation_id("main"), Some("r1"));
+        assert_eq!(state.find_open_operations("main", Some(1)).unwrap().len(), 1);
+
+        let full_log = state.get_log(None, None).unwrap();
+        assert_eq!(full_log.len(), 3);
+        assert_eq!(state.get_log(Some(0), None).unwrap().len(), 3);
+        let tail = state.get_log(Some(1), Some(1)).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].seq(), 2);
+        assert!(state.get_log(Some(3), None).unwrap().is_empty());
+        assert!(state.get_log(Some(99), None).unwrap().is_empty());
+
+        let fork_tree = state.create_fork_mutations(&ForkOptions::Tree).unwrap();
+        assert_eq!(fork_tree.len(), 3);
+        let fork_branch = state
+            .create_fork_mutations(&ForkOptions::Branch {
+                entry_id: Some("e1".to_owned()),
+                position: Some(ForkPosition::At),
+            })
+            .unwrap();
+        assert_eq!(fork_branch.len(), 3);
+    }
 }

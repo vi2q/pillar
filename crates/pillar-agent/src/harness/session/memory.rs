@@ -535,20 +535,14 @@ impl SessionStorage for InMemorySessionStorage {
         let mut state = self.lock();
         state.require_lane(&new_record.lane)?;
         state.validate_unused_id(&new_record.id)?;
-        let current_open_operation_id = state
-            .find_open_operations(&new_record.lane, Some(1))?
-            .into_iter()
-            .next()
-            .map(|record| record.id);
         if matches!(new_record.payload, RecordPayload::OperationStarted { .. })
-            && current_open_operation_id.is_some()
+            && let Some(open_id) = state.latest_open_operation_id(&new_record.lane)
         {
             return Err(SessionError::new(
                 SessionErrorCode::Storage,
                 format!(
                     "Lane {} already has an open operation {}",
-                    new_record.lane,
-                    current_open_operation_id.unwrap_or_default()
+                    new_record.lane, open_id
                 ),
             ));
         }
