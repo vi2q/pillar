@@ -341,29 +341,41 @@ impl FileSystem for StdFsExecutionEnv {
 
     async fn append_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
         let resolved = resolve_path(&self.cwd, path);
-        if let Some(parent) = Path::new(&resolved).parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|error| file_error_from_io(&error, &resolved))?;
-        }
-        use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&resolved)
-            .await
-            .map_err(|error| file_error_from_io(&error, &resolved))?;
-        file.write_all(content)
-            .await
-            .map_err(|error| file_error_from_io(&error, &resolved))?;
-        // tokio's `File` buffers writes and performs the actual syscall in a
-        // mandatory blocking task that completes asynchronously; without the
-        // flush, a reader that opens the file right after `write_all` returns
-        // can observe a still-empty append (upstream Node fs.appendFile is
-        // synchronous and coherent).
-        file.flush()
-            .await
-            .map_err(|error| file_error_from_io(&error, &resolved))
+        let bytes = content.to_vec();
+        // Coalesce open + optional parent mkdir + write_all into a single blocking hop
+        // so synchronous std::fs write_all is immediately coherent without tokio::fs's
+        // 4 separate blocking tasks (create_dir_all, open, write, flush).
+        tokio::task::spawn_blocking(move || {
+            let mut file = match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&resolved)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = Path::new(&resolved).parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|err| file_error_from_io(&err, &resolved))?;
+                    }
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&resolved)
+                        .map_err(|err| file_error_from_io(&err, &resolved))?
+                }
+                Err(error) => return Err(file_error_from_io(&error, &resolved)),
+            };
+            std::io::Write::write_all(&mut file, &bytes)
+                .map_err(|error| file_error_from_io(&error, &resolved))
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err(FileError::new(
+                FileErrorCode::Unknown,
+                format!("append task failed: {error}"),
+                None,
+            ))
+        })
     }
 
     async fn rename_file(
