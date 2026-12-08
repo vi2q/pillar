@@ -812,6 +812,27 @@ impl SessionStorage for SqliteSessionStorage {
         })
     }
 
+    fn get_labels(&self, ids: &[&str]) -> Result<Vec<Option<String>>, SessionError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        with_shared_db(&self.db, |db| {
+            let rows = crate::storage::read_latest_label_facts_for_keys(db, &self.metadata.id, ids)
+                .map_err(|error| SessionError::new(SessionErrorCode::Storage, error.to_string()))?;
+            if rows.is_empty() {
+                return Ok(vec![None; ids.len()]);
+            }
+            let by_key: std::collections::HashMap<String, String> = rows
+                .into_iter()
+                .map(|(key, value)| {
+                    let parsed = serde_json::from_str(&value).unwrap_or(value);
+                    (key, parsed)
+                })
+                .collect();
+            Ok(ids.iter().map(|id| by_key.get(*id).cloned()).collect())
+        })
+    }
+
     fn set_label(&self, id: &str, label: Option<String>) -> Result<(), SessionError> {
         self.enqueue_write(|db| {
             if read_entry_row(db, &self.metadata.id, id).is_none() {
@@ -1621,6 +1642,25 @@ mod tests {
         // Name/label getters decode the latest fact.
         assert_eq!(storage.get_name().unwrap().as_deref(), Some("session-name"));
         assert_eq!(storage.get_label("e1").unwrap().as_deref(), Some("pinned"));
+        storage
+            .append_entry(message_entry("e2", "b"), "main")
+            .unwrap();
+        storage.set_label("e2", Some("first".to_string())).unwrap();
+        storage.set_label("e2", Some("second".to_string())).unwrap();
+        storage
+            .append_entry(message_entry("e3", "c"), "main")
+            .unwrap();
+        storage.set_label("e3", Some("temp".to_string())).unwrap();
+        storage.set_label("e3", None).unwrap();
+        assert_eq!(
+            storage.get_labels(&["e1", "e2", "e3", "e1"]).unwrap(),
+            vec![
+                Some("pinned".to_string()),
+                Some("second".to_string()),
+                None,
+                Some("pinned".to_string()),
+            ]
+        );
         // Label on a missing entry fails.
         assert_eq!(
             storage

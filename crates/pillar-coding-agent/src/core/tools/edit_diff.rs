@@ -7,6 +7,8 @@
 //! of the jsdiff `createTwoFilesPatch` output; both produce a standard
 //! unified patch with the same context rules.
 
+use std::borrow::Cow;
+
 use similar::{ChangeTag, TextDiff};
 
 /// An exact-text replacement (upstream `Edit`).
@@ -49,46 +51,68 @@ pub fn restore_line_endings(text: &str, ending: &str) -> String {
     }
 }
 
+#[inline]
+fn is_ascii_line_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\x0B' | b'\x0C' | b'\r')
+}
+
+/// Fast check for whether `normalize_for_fuzzy_match` would return `text`
+/// unchanged: all ASCII and no line ending in ASCII whitespace.
+fn is_already_fuzzy_normalized(text: &str) -> bool {
+    if !text.is_ascii() {
+        return false;
+    }
+    for line in text.split('\n') {
+        if let Some(&last) = line.as_bytes().last()
+            && is_ascii_line_whitespace(last)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn map_fuzzy_char(ch: char) -> char {
+    match ch {
+        c @ '\u{ff01}'..='\u{ff5e}' => char::from_u32(0x21 + (c as u32 - 0xff01)).unwrap_or(c),
+        '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' => '\'',
+        '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' => '"',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+        | '\u{2212}' => '-',
+        '\u{00a0}' | '\u{2002}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
+        _ => ch,
+    }
+}
+
+/// Single-pass CoW fuzzy normalization: borrows `text` with zero allocations
+/// when already normalized, and otherwise allocates at most one `String`.
+fn normalize_for_fuzzy_match_cow(text: &str) -> Cow<'_, str> {
+    if is_already_fuzzy_normalized(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_ascii() {
+            out.push_str(trimmed);
+        } else {
+            for ch in trimmed.chars() {
+                out.push(map_fuzzy_char(ch));
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Normalize text for fuzzy matching (upstream `normalizeForFuzzyMatch`):
 /// NFKC, per-line trailing whitespace stripped, smart quotes to ASCII,
 /// Unicode dashes to `-`, special spaces to regular space.
 pub fn normalize_for_fuzzy_match(text: &str) -> String {
-    let nfkc = unicode_normalization_nfkc(text);
-    nfkc.split('\n')
-        .map(|line| line.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .replace(['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'], "'")
-        .replace(['\u{201c}', '\u{201d}', '\u{201e}', '\u{201f}'], "\"")
-        .replace(
-            [
-                '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}',
-            ],
-            "-",
-        )
-        .replace(
-            [
-                '\u{00a0}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}',
-                '\u{2008}', '\u{2009}', '\u{200a}', '\u{202f}', '\u{205f}', '\u{3000}',
-            ],
-            " ",
-        )
-}
-
-/// NFKC normalization without pulling in a full unicode crate: the port
-/// maps the character classes the fuzzy matcher actually encounters
-/// (fullwidth forms, common compatibility glyphs). Characters outside the
-/// mapped classes pass through unchanged.
-fn unicode_normalization_nfkc(text: &str) -> String {
-    text.chars()
-        .map(|ch| match ch {
-            // Fullwidth ASCII variants (U+FF01-U+FF5E) -> ASCII.
-            c @ '\u{ff01}'..='\u{ff5e}' => char::from_u32(0x21 + (c as u32 - 0xff01)).unwrap_or(c),
-            // Fullwidth space -> space.
-            '\u{3000}' => ' ',
-            _ => ch,
-        })
-        .collect()
+    normalize_for_fuzzy_match_cow(text).into_owned()
 }
 
 fn split_lines_with_endings(content: &str) -> Vec<&str> {
@@ -152,15 +176,15 @@ pub fn fuzzy_find_text(content: &str, old_text: &str) -> FuzzyMatchResult {
         };
     }
 
-    let fuzzy_content = normalize_for_fuzzy_match(content);
-    let fuzzy_old_text = normalize_for_fuzzy_match(old_text);
-    match fuzzy_content.find(&fuzzy_old_text) {
+    let fuzzy_content = normalize_for_fuzzy_match_cow(content);
+    let fuzzy_old_text = normalize_for_fuzzy_match_cow(old_text);
+    match fuzzy_content.find(fuzzy_old_text.as_ref()) {
         Some(fuzzy_index) => FuzzyMatchResult {
             found: true,
             index: fuzzy_index,
             match_length: fuzzy_old_text.len(),
             used_fuzzy_match: true,
-            content_for_replacement: fuzzy_content,
+            content_for_replacement: fuzzy_content.into_owned(),
         },
         None => FuzzyMatchResult {
             found: false,
@@ -170,12 +194,6 @@ pub fn fuzzy_find_text(content: &str, old_text: &str) -> FuzzyMatchResult {
             content_for_replacement: content.to_string(),
         },
     }
-}
-
-fn count_occurrences(content: &str, old_text: &str) -> usize {
-    let fuzzy_content = normalize_for_fuzzy_match(content);
-    let fuzzy_old_text = normalize_for_fuzzy_match(old_text);
-    fuzzy_content.matches(&fuzzy_old_text).count()
 }
 
 fn get_not_found_error(path: &str, edit_index: usize, total_edits: usize) -> String {
@@ -234,17 +252,37 @@ struct TextReplacement {
     new_text: String,
 }
 
-fn apply_replacements(content: &str, replacements: &[TextReplacement], offset: usize) -> String {
-    let mut result = content.to_string();
-    for replacement in replacements.iter().rev() {
+fn apply_replacements_into(
+    out: &mut String,
+    content: &str,
+    replacements: &[&TextReplacement],
+    offset: usize,
+) {
+    let mut cursor = 0usize;
+    for replacement in replacements {
         let match_index = replacement.match_index - offset;
-        result = format!(
-            "{}{}{}",
-            &result[..match_index],
-            replacement.new_text,
-            &result[match_index + replacement.match_length..]
-        );
+        out.push_str(&content[cursor..match_index]);
+        out.push_str(&replacement.new_text);
+        cursor = match_index + replacement.match_length;
     }
+    out.push_str(&content[cursor..]);
+}
+
+fn apply_replacements(content: &str, replacements: &[TextReplacement], offset: usize) -> String {
+    let delta: isize = replacements
+        .iter()
+        .map(|r| r.new_text.len() as isize - r.match_length as isize)
+        .sum();
+    let capacity = (content.len() as isize + delta).max(0) as usize;
+    let mut result = String::with_capacity(capacity);
+    let mut cursor = 0usize;
+    for replacement in replacements {
+        let match_index = replacement.match_index - offset;
+        result.push_str(&content[cursor..match_index]);
+        result.push_str(&replacement.new_text);
+        cursor = match_index + replacement.match_length;
+    }
+    result.push_str(&content[cursor..]);
     result
 }
 
@@ -287,28 +325,25 @@ fn apply_replacements_preserving_unchanged_lines(
     }
 
     let mut original_line_index = 0usize;
-    let mut result = String::new();
+    let mut result = String::with_capacity(original_content.len());
     for (start_line, end_line, group_replacements) in &groups {
-        result.push_str(&original_lines[original_line_index..*start_line].join(""));
+        for line in &original_lines[original_line_index..*start_line] {
+            result.push_str(line);
+        }
 
         let group_start_offset = base_lines[*start_line].start;
         let group_end_offset = base_lines[end_line - 1].end;
-        let group_refs: Vec<TextReplacement> = group_replacements
-            .iter()
-            .map(|r| TextReplacement {
-                match_index: r.match_index,
-                match_length: r.match_length,
-                new_text: r.new_text.clone(),
-            })
-            .collect();
-        result.push_str(&apply_replacements(
+        apply_replacements_into(
+            &mut result,
             &base_content[group_start_offset..group_end_offset],
-            &group_refs,
+            group_replacements,
             group_start_offset,
-        ));
+        );
         original_line_index = *end_line;
     }
-    result.push_str(&original_lines[original_line_index..].join(""));
+    for line in &original_lines[original_line_index..] {
+        result.push_str(line);
+    }
 
     Ok(result)
 }
@@ -366,23 +401,57 @@ pub fn apply_edits_to_normalized_content(
         }
     }
 
-    let used_fuzzy_match = normalized_edits
-        .iter()
-        .any(|edit| fuzzy_find_text(normalized_content, &edit.old_text).used_fuzzy_match);
-    let replacement_base_content = if used_fuzzy_match {
-        normalize_for_fuzzy_match(normalized_content)
-    } else {
-        normalized_content.to_string()
-    };
-
-    let mut matched_edits: Vec<MatchedEdit> = Vec::new();
-    for (i, edit) in normalized_edits.iter().enumerate() {
-        let match_result = fuzzy_find_text(&replacement_base_content, &edit.old_text);
-        if !match_result.found {
-            return Err(get_not_found_error(path, i, normalized_edits.len()));
+    let mut cached_fuzzy_content: Option<Cow<'_, str>> = None;
+    let mut used_fuzzy_match = false;
+    for edit in &normalized_edits {
+        if normalized_content.contains(&edit.old_text) {
+            continue;
         }
+        let fuzzy = cached_fuzzy_content
+            .get_or_insert_with(|| normalize_for_fuzzy_match_cow(normalized_content));
+        let fuzzy_old = normalize_for_fuzzy_match_cow(&edit.old_text);
+        if fuzzy.contains(fuzzy_old.as_ref()) {
+            used_fuzzy_match = true;
+            break;
+        }
+    }
 
-        let occurrences = count_occurrences(&replacement_base_content, &edit.old_text);
+    let replacement_base_content: Cow<'_, str> = if used_fuzzy_match {
+        cached_fuzzy_content
+            .take()
+            .unwrap_or_else(|| normalize_for_fuzzy_match_cow(normalized_content))
+    } else {
+        Cow::Borrowed(normalized_content)
+    };
+    let mut fuzzy_for_count: Option<Cow<'_, str>> = None;
+    let base_str = replacement_base_content.as_ref();
+
+    let mut matched_edits: Vec<MatchedEdit> = Vec::with_capacity(normalized_edits.len());
+    for (i, edit) in normalized_edits.iter().enumerate() {
+        let mut fuzzy_old_cached: Option<Cow<'_, str>> = None;
+        let (match_index, match_length) = if let Some(exact_index) = base_str.find(&edit.old_text) {
+            (exact_index, edit.old_text.len())
+        } else {
+            let fuzzy_base: &str = if used_fuzzy_match {
+                base_str
+            } else {
+                fuzzy_for_count.get_or_insert_with(|| normalize_for_fuzzy_match_cow(base_str))
+            };
+            let fuzzy_old = fuzzy_old_cached.insert(normalize_for_fuzzy_match_cow(&edit.old_text));
+            let Some(fuzzy_index) = fuzzy_base.find(fuzzy_old.as_ref()) else {
+                return Err(get_not_found_error(path, i, normalized_edits.len()));
+            };
+            (fuzzy_index, fuzzy_old.len())
+        };
+
+        let fuzzy_base: &str = if used_fuzzy_match {
+            base_str
+        } else {
+            fuzzy_for_count.get_or_insert_with(|| normalize_for_fuzzy_match_cow(base_str))
+        };
+        let fuzzy_old = fuzzy_old_cached
+            .get_or_insert_with(|| normalize_for_fuzzy_match_cow(&edit.old_text));
+        let occurrences = fuzzy_base.matches(fuzzy_old.as_ref()).count();
         if occurrences > 1 {
             return Err(get_duplicate_error(
                 path,
@@ -394,8 +463,8 @@ pub fn apply_edits_to_normalized_content(
 
         matched_edits.push(MatchedEdit {
             edit_index: i,
-            match_index: match_result.index,
-            match_length: match_result.match_length,
+            match_index,
+            match_length,
             new_text: edit.new_text.clone(),
         });
     }
@@ -414,21 +483,21 @@ pub fn apply_edits_to_normalized_content(
 
     let base_content = normalized_content.to_string();
     let replacement_refs: Vec<TextReplacement> = matched_edits
-        .iter()
+        .into_iter()
         .map(|m| TextReplacement {
             match_index: m.match_index,
             match_length: m.match_length,
-            new_text: m.new_text.clone(),
+            new_text: m.new_text,
         })
         .collect();
     let new_content = if used_fuzzy_match {
         apply_replacements_preserving_unchanged_lines(
             normalized_content,
-            &replacement_base_content,
+            replacement_base_content.as_ref(),
             &replacement_refs,
         )?
     } else {
-        apply_replacements(&replacement_base_content, &replacement_refs, 0)
+        apply_replacements(replacement_base_content.as_ref(), &replacement_refs, 0)
     };
 
     if base_content == new_content {
@@ -695,4 +764,37 @@ pub fn compute_edits_diff(path: &str, edits: &[Edit], cwd: &str) -> Result<EditD
         diff,
         first_changed_line,
     })
+}
+
+#[cfg(test)]
+mod r15_07_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_for_fuzzy_match_cow_borrows_clean_ascii_and_matches_special_chars() {
+        assert!(matches!(
+            normalize_for_fuzzy_match_cow("alpha\nbeta\n\ngamma"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            normalize_for_fuzzy_match_cow("alpha \nbeta"),
+            Cow::Owned(_)
+        ));
+        let input = "\u{ff21}\u{ff42}\u{3000}\u{2018}q\u{2019}\u{201c}d\u{201d}\u{2014}\u{2212}\u{00a0}end \u{3000}\nnext\t\u{202f}";
+        assert_eq!(
+            normalize_for_fuzzy_match(input),
+            "Ab 'q'\"d\"-- end\nnext"
+        );
+        // Exact match plus fuzzy duplicate must still be rejected as duplicate.
+        let err = apply_edits_to_normalized_content(
+            "\u{2018}dup\u{2019}\n'dup'\n",
+            &[Edit {
+                old_text: "'dup'".to_string(),
+                new_text: "'one'".to_string(),
+            }],
+            "f.rs",
+        )
+        .unwrap_err();
+        assert!(err.contains("Found 2 occurrences"), "{err}");
+    }
 }

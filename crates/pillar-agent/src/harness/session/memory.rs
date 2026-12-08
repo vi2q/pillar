@@ -52,6 +52,9 @@ pub trait SessionStorage: Send + Sync {
     fn get_name(&self) -> Result<Option<String>, SessionError>;
     fn set_name(&self, name: Option<String>) -> Result<(), SessionError>;
     fn get_label(&self, id: &str) -> Result<Option<String>, SessionError>;
+    fn get_labels(&self, ids: &[&str]) -> Result<Vec<Option<String>>, SessionError> {
+        ids.iter().map(|id| self.get_label(id)).collect()
+    }
     fn set_label(&self, id: &str, label: Option<String>) -> Result<(), SessionError>;
     fn get_stats(&self) -> Result<SessionStats, SessionError>;
 
@@ -188,6 +191,10 @@ impl Session {
 
     pub fn get_label(&self, target_id: &str) -> Result<Option<String>, SessionError> {
         self.storage.get_label(target_id)
+    }
+
+    pub fn get_labels(&self, target_ids: &[&str]) -> Result<Vec<Option<String>>, SessionError> {
+        self.storage.get_labels(target_ids)
     }
 
     pub fn set_label(&self, target_id: &str, label: Option<String>) -> Result<(), SessionError> {
@@ -604,6 +611,10 @@ impl SessionStorage for InMemorySessionStorage {
 
     fn get_label(&self, id: &str) -> Result<Option<String>, SessionError> {
         Ok(self.lock().get_label(id).map(str::to_owned))
+    }
+
+    fn get_labels(&self, ids: &[&str]) -> Result<Vec<Option<String>>, SessionError> {
+        Ok(self.lock().get_labels(ids))
     }
 
     fn set_label(&self, id: &str, label: Option<String>) -> Result<(), SessionError> {

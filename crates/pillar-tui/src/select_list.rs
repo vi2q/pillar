@@ -13,10 +13,9 @@ use crate::text_utils::{truncate_to_width, visible_width};
 const DEFAULT_PRIMARY_COLUMN_WIDTH: usize = 32;
 const PRIMARY_COLUMN_GAP: usize = 2;
 const MIN_DESCRIPTION_WIDTH: usize = 10;
+const PREFIX_WIDTH: usize = 2;
 
 fn normalize_to_single_line(text: &str) -> String {
-    // Collapse runs of CR/LF into a single space (upstream
-    // /[\r\n]+/g → " ").
     let mut out = String::with_capacity(text.len());
     let mut in_run = false;
     for ch in text.chars() {
@@ -30,11 +29,30 @@ fn normalize_to_single_line(text: &str) -> String {
             out.push(ch);
         }
     }
-    out.trim().to_string()
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn clamp(value: usize, min: usize, max: usize) -> usize {
     value.max(min).min(max)
+}
+
+fn display_value(item: &SelectItem) -> &str {
+    if item.label.is_empty() {
+        &item.value
+    } else {
+        &item.label
+    }
+}
+
+struct CachedItemMeta {
+    lowercase_value: String,
+    primary_width: usize,
+    description_single_line: Option<String>,
 }
 
 /// A selectable item (upstream `SelectItem`).
@@ -92,7 +110,14 @@ pub struct TruncatePrimaryContext<'a> {
 /// Filtered select list (upstream `SelectList`).
 pub struct SelectList {
     items: Vec<SelectItem>,
+    item_meta: Vec<CachedItemMeta>,
+    /// Populated only when a non-empty filter is active; unfiltered views
+    /// borrow `items` directly to avoid duplicating the full list.
     filtered_items: Vec<SelectItem>,
+    filtered_meta_indices: Vec<usize>,
+    is_filtered: bool,
+    unfiltered_primary_column_width: usize,
+    cached_primary_column_width: usize,
     selected_index: usize,
     max_visible: usize,
     layout: SelectListLayoutOptions,
@@ -104,9 +129,30 @@ impl SelectList {
         max_visible: usize,
         layout: SelectListLayoutOptions,
     ) -> Self {
+        let mut widest_primary = 0usize;
+        let mut item_meta = Vec::with_capacity(items.len());
+        for item in &items {
+            let primary_width = visible_width(display_value(item)) + PRIMARY_COLUMN_GAP;
+            widest_primary = widest_primary.max(primary_width);
+            item_meta.push(CachedItemMeta {
+                lowercase_value: item.value.to_lowercase(),
+                primary_width,
+                description_single_line: item
+                    .description
+                    .as_deref()
+                    .map(normalize_to_single_line),
+            });
+        }
+        let bounds = primary_column_bounds(&layout);
+        let unfiltered_primary_column_width = clamp(widest_primary, bounds.0, bounds.1);
         Self {
-            filtered_items: items.clone(),
             items,
+            item_meta,
+            filtered_items: Vec::new(),
+            filtered_meta_indices: Vec::new(),
+            is_filtered: false,
+            unfiltered_primary_column_width,
+            cached_primary_column_width: unfiltered_primary_column_width,
             selected_index: 0,
             max_visible,
             layout,
@@ -116,18 +162,33 @@ impl SelectList {
     /// Filter by case-insensitive value prefix; resets selection
     /// (upstream `setFilter`).
     pub fn set_filter(&mut self, filter: &str) {
-        let filter = filter.to_lowercase();
-        self.filtered_items = self
-            .items
-            .iter()
-            .filter(|item| item.value.to_lowercase().starts_with(&filter))
-            .cloned()
-            .collect();
         self.selected_index = 0;
+        if filter.is_empty() {
+            self.is_filtered = false;
+            self.filtered_items.clear();
+            self.filtered_meta_indices.clear();
+            self.cached_primary_column_width = self.unfiltered_primary_column_width;
+            return;
+        }
+        let filter = filter.to_lowercase();
+        self.is_filtered = true;
+        self.filtered_items.clear();
+        self.filtered_meta_indices.clear();
+        let mut widest_primary = 0usize;
+        for (idx, (item, meta)) in self.items.iter().zip(&self.item_meta).enumerate() {
+            if meta.lowercase_value.starts_with(&filter) {
+                self.filtered_items.push(item.clone());
+                self.filtered_meta_indices.push(idx);
+                widest_primary = widest_primary.max(meta.primary_width);
+            }
+        }
+        let bounds = primary_column_bounds(&self.layout);
+        self.cached_primary_column_width = clamp(widest_primary, bounds.0, bounds.1);
     }
 
     pub fn set_selected_index(&mut self, index: usize) {
-        self.selected_index = index.min(self.filtered_items.len().saturating_sub(1));
+        let len = self.filtered_items().len();
+        self.selected_index = index.min(len.saturating_sub(1));
     }
 
     pub fn selected_index(&self) -> usize {
@@ -135,18 +196,23 @@ impl SelectList {
     }
 
     pub fn filtered_items(&self) -> &[SelectItem] {
-        &self.filtered_items
+        if self.is_filtered {
+            &self.filtered_items
+        } else {
+            &self.items
+        }
     }
 
     /// Currently highlighted item (upstream `getSelectedItem`).
     pub fn get_selected_item(&self) -> Option<&SelectItem> {
-        self.filtered_items.get(self.selected_index)
+        self.filtered_items().get(self.selected_index)
     }
 
     /// Move up with wrap (upstream the `tui.select.up` branch).
     pub fn move_up(&mut self) {
+        let len = self.filtered_items().len();
         self.selected_index = if self.selected_index == 0 {
-            self.filtered_items.len().saturating_sub(1)
+            len.saturating_sub(1)
         } else {
             self.selected_index - 1
         };
@@ -154,50 +220,50 @@ impl SelectList {
 
     /// Move down with wrap (upstream the `tui.select.down` branch).
     pub fn move_down(&mut self) {
-        if !self.filtered_items.is_empty() {
-            self.selected_index = (self.selected_index + 1) % self.filtered_items.len();
+        let len = self.filtered_items().len();
+        if len > 0 {
+            self.selected_index = (self.selected_index + 1) % len;
         }
     }
 
     pub fn render(&self, width: usize, theme: &SelectListTheme) -> Vec<String> {
-        let mut lines: Vec<String> = Vec::new();
-
-        if self.filtered_items.is_empty() {
-            lines.push((theme.no_match)("  No matching commands"));
-            return lines;
+        let visible_items = self.filtered_items();
+        if visible_items.is_empty() {
+            return vec![(theme.no_match)("  No matching commands")];
         }
 
-        let primary_column_width = self.get_primary_column_width();
-
+        let primary_column_width = self.cached_primary_column_width;
+        let total = visible_items.len();
         let start_index = self
             .selected_index
             .saturating_sub(self.max_visible / 2)
-            .min(self.filtered_items.len().saturating_sub(self.max_visible));
-        let end_index = (start_index + self.max_visible).min(self.filtered_items.len());
+            .min(total.saturating_sub(self.max_visible));
+        let end_index = (start_index + self.max_visible).min(total);
+        let has_scroll = start_index > 0 || end_index < total;
+        let mut lines = Vec::with_capacity((end_index - start_index) + usize::from(has_scroll));
 
-        for i in start_index..end_index {
-            let item = &self.filtered_items[i];
+        for (offset, item) in visible_items[start_index..end_index].iter().enumerate() {
+            let i = start_index + offset;
+            let meta_index = if self.is_filtered {
+                self.filtered_meta_indices[i]
+            } else {
+                i
+            };
             let is_selected = i == self.selected_index;
-            let description_single_line = item
-                .description
-                .as_ref()
-                .map(|d| normalize_to_single_line(d));
+            let description_single_line =
+                self.item_meta[meta_index].description_single_line.as_deref();
             lines.push(self.render_item(
                 item,
                 is_selected,
                 width,
-                description_single_line.as_deref(),
+                description_single_line,
                 primary_column_width,
                 theme,
             ));
         }
 
-        if start_index > 0 || end_index < self.filtered_items.len() {
-            let scroll_text = format!(
-                "  ({}/{})",
-                self.selected_index + 1,
-                self.filtered_items.len()
-            );
+        if has_scroll {
+            let scroll_text = format!("  ({}/{})", self.selected_index + 1, total);
             lines.push((theme.scroll_info)(&truncate_to_width(
                 &scroll_text,
                 width.saturating_sub(2),
@@ -219,13 +285,12 @@ impl SelectList {
         theme: &SelectListTheme,
     ) -> String {
         let prefix = if is_selected { "→ " } else { "  " };
-        let prefix_width = visible_width(prefix);
 
         if let Some(description) = description_single_line
             && width > 40
         {
             let effective_primary_column_width = primary_column_width
-                .min(width.saturating_sub(prefix_width + 4))
+                .min(width.saturating_sub(PREFIX_WIDTH + 4))
                 .max(1);
             let max_primary_width = (effective_primary_column_width - 1).max(1);
             let truncated_value = self.truncate_primary(
@@ -235,58 +300,51 @@ impl SelectList {
                 effective_primary_column_width,
             );
             let truncated_value_width = visible_width(&truncated_value);
-            let spacing = " ".repeat(
-                effective_primary_column_width
-                    .saturating_sub(truncated_value_width)
-                    .max(1),
-            );
-            let description_start = prefix_width + truncated_value_width + spacing.len();
-            let remaining_width = width.saturating_sub(description_start + 2); // -2 for safety
+            let spacing_len = effective_primary_column_width
+                .saturating_sub(truncated_value_width)
+                .max(1);
+            let description_start = PREFIX_WIDTH + truncated_value_width + spacing_len;
+            let remaining_width = width.saturating_sub(description_start + 2);
 
             if remaining_width > MIN_DESCRIPTION_WIDTH {
                 let truncated_desc = truncate_to_width(description, remaining_width, "", false);
                 if is_selected {
-                    return (theme.selected_text)(&format!(
-                        "{prefix}{truncated_value}{spacing}{truncated_desc}"
-                    ));
+                    let mut buf = String::with_capacity(
+                        prefix.len() + truncated_value.len() + spacing_len + truncated_desc.len(),
+                    );
+                    buf.push_str(prefix);
+                    buf.push_str(&truncated_value);
+                    for _ in 0..spacing_len {
+                        buf.push(' ');
+                    }
+                    buf.push_str(&truncated_desc);
+                    return (theme.selected_text)(&buf);
                 }
-                let desc_text = (theme.description)(&format!("{spacing}{truncated_desc}"));
-                return format!("{prefix}{truncated_value}{desc_text}");
+                let mut desc_buf = String::with_capacity(spacing_len + truncated_desc.len());
+                for _ in 0..spacing_len {
+                    desc_buf.push(' ');
+                }
+                desc_buf.push_str(&truncated_desc);
+                let desc_text = (theme.description)(&desc_buf);
+                let mut out =
+                    String::with_capacity(prefix.len() + truncated_value.len() + desc_text.len());
+                out.push_str(prefix);
+                out.push_str(&truncated_value);
+                out.push_str(&desc_text);
+                return out;
             }
         }
 
-        let max_width = width.saturating_sub(prefix_width + 2);
+        let max_width = width.saturating_sub(PREFIX_WIDTH + 2);
         let truncated_value = self.truncate_primary(item, is_selected, max_width, max_width);
+        let mut out = String::with_capacity(prefix.len() + truncated_value.len());
+        out.push_str(prefix);
+        out.push_str(&truncated_value);
         if is_selected {
-            (theme.selected_text)(&format!("{prefix}{truncated_value}"))
+            (theme.selected_text)(&out)
         } else {
-            format!("{prefix}{truncated_value}")
+            out
         }
-    }
-
-    fn get_primary_column_width(&self) -> usize {
-        let bounds = self.get_primary_column_bounds();
-        let widest_primary = self
-            .filtered_items
-            .iter()
-            .map(|item| visible_width(&self.get_display_value(item)) + PRIMARY_COLUMN_GAP)
-            .max()
-            .unwrap_or(0);
-        clamp(widest_primary, bounds.0, bounds.1)
-    }
-
-    fn get_primary_column_bounds(&self) -> (usize, usize) {
-        let raw_min = self
-            .layout
-            .min_primary_column_width
-            .or(self.layout.max_primary_column_width)
-            .unwrap_or(DEFAULT_PRIMARY_COLUMN_WIDTH);
-        let raw_max = self
-            .layout
-            .max_primary_column_width
-            .or(self.layout.min_primary_column_width)
-            .unwrap_or(DEFAULT_PRIMARY_COLUMN_WIDTH);
-        (raw_min.min(raw_max).max(1), raw_min.max(raw_max).max(1))
     }
 
     fn truncate_primary(
@@ -296,25 +354,71 @@ impl SelectList {
         max_width: usize,
         column_width: usize,
     ) -> String {
-        let display_value = self.get_display_value(item);
-        let truncated_value = match &self.layout.truncate_primary {
-            Some(hook) => hook(TruncatePrimaryContext {
-                text: &display_value,
-                max_width,
-                column_width,
-                item,
-                is_selected,
-            }),
-            None => truncate_to_width(&display_value, max_width, "", false),
-        };
-        truncate_to_width(&truncated_value, max_width, "", false)
-    }
-
-    fn get_display_value(&self, item: &SelectItem) -> String {
-        if item.label.is_empty() {
-            item.value.clone()
-        } else {
-            item.label.clone()
+        let display = display_value(item);
+        match &self.layout.truncate_primary {
+            Some(hook) => {
+                let custom = hook(TruncatePrimaryContext {
+                    text: display,
+                    max_width,
+                    column_width,
+                    item,
+                    is_selected,
+                });
+                truncate_to_width(&custom, max_width, "", false)
+            }
+            None => truncate_to_width(display, max_width, "", false),
         }
+    }
+}
+
+fn primary_column_bounds(layout: &SelectListLayoutOptions) -> (usize, usize) {
+    let raw_min = layout
+        .min_primary_column_width
+        .or(layout.max_primary_column_width)
+        .unwrap_or(DEFAULT_PRIMARY_COLUMN_WIDTH);
+    let raw_max = layout
+        .max_primary_column_width
+        .or(layout.min_primary_column_width)
+        .unwrap_or(DEFAULT_PRIMARY_COLUMN_WIDTH);
+    (raw_min.min(raw_max).max(1), raw_min.max(raw_max).max(1))
+}
+
+#[cfg(test)]
+mod r16_06_tests {
+    use super::*;
+
+    #[test]
+    fn filter_reset_and_cached_column_width_match_dynamic_width() {
+        let items = vec![
+            SelectItem {
+                value: "short".into(),
+                label: "short".into(),
+                description: Some("line1\r\nline2".into()),
+            },
+            SelectItem {
+                value: "very-long-command-name".into(),
+                label: "very-long-command-name".into(),
+                description: Some("details".into()),
+            },
+        ];
+        let mut list = SelectList::new(
+            items,
+            5,
+            SelectListLayoutOptions {
+                min_primary_column_width: Some(8),
+                max_primary_column_width: Some(40),
+                truncate_primary: None,
+            },
+        );
+        let theme = SelectListTheme::default();
+        assert_eq!(list.cached_primary_column_width, "very-long-command-name".len() + 2);
+        list.set_filter("sho");
+        assert_eq!(list.filtered_items().len(), 1);
+        assert_eq!(list.cached_primary_column_width, 8);
+        let lines = list.render(80, &theme);
+        assert!(lines[0].contains("line1 line2"), "{lines:?}");
+        list.set_filter("");
+        assert_eq!(list.filtered_items().len(), 2);
+        assert_eq!(list.cached_primary_column_width, "very-long-command-name".len() + 2);
     }
 }

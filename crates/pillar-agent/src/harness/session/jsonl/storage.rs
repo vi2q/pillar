@@ -527,6 +527,10 @@ impl<F: FileSystem + 'static> SessionStorage for JsonlSessionStorage<F> {
         Ok(self.read_state().get_label(id).map(str::to_owned))
     }
 
+    fn get_labels(&self, ids: &[&str]) -> Result<Vec<Option<String>>, SessionError> {
+        Ok(self.read_state().get_labels(ids))
+    }
+
     fn set_label(&self, id: &str, label: Option<String>) -> Result<(), SessionError> {
         let _write = self.lock_write();
         let seq = {

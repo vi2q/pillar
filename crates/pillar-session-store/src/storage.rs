@@ -532,6 +532,66 @@ pub fn read_latest_label_facts(
     rows.collect()
 }
 
+/// Read the latest non-null label facts for a specific set of entry keys in
+/// batched queries instead of one query per key.
+pub fn read_latest_label_facts_for_keys(
+    db: &Connection,
+    session_id: &str,
+    keys: &[&str],
+) -> rusqlite::Result<Vec<(String, String)>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_any_label = db
+        .prepare_cached(
+            "SELECT 1 FROM facts WHERE session_id = ?1 AND kind = 'label' LIMIT 1",
+        )?
+        .exists(rusqlite::params![session_id])?;
+    if !has_any_label {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    for chunk in keys.chunks(500) {
+        let mut placeholders = String::with_capacity(chunk.len() * 4);
+        for i in 0..chunk.len() {
+            if i > 0 {
+                placeholders.push(',');
+            }
+            use std::fmt::Write;
+            let _ = write!(&mut placeholders, "?{}", i + 2);
+        }
+        let sql = format!(
+            "SELECT f.key, f.value
+             FROM facts AS f
+             WHERE f.session_id = ?1
+                 AND f.kind = 'label'
+                 AND f.key IN ({placeholders})
+                 AND f.value IS NOT NULL
+                 AND f.seq = (
+                    SELECT MAX(candidate.seq)
+                    FROM facts AS candidate
+                    WHERE candidate.session_id = f.session_id
+                        AND candidate.kind = 'label'
+                        AND candidate.key = f.key
+                 )"
+        );
+        let mut statement = db.prepare(&sql)?;
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+        params.push(&session_id);
+        for key in chunk {
+            params.push(key);
+        }
+        let rows = statement.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
 pub fn read_fact_rows(
     db: &Connection,
     session_id: &str,

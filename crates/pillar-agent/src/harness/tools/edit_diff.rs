@@ -50,6 +50,58 @@ pub fn restore_line_endings(text: &str, ending: &str) -> String {
     }
 }
 
+#[inline]
+fn is_ascii_line_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\x0B' | b'\x0C' | b'\r')
+}
+
+fn is_already_fuzzy_normalized(text: &str) -> bool {
+    if !text.is_ascii() {
+        return false;
+    }
+    for line in text.split('\n') {
+        if let Some(&last) = line.as_bytes().last()
+            && is_ascii_line_whitespace(last)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn map_fuzzy_char(ch: char) -> char {
+    match ch {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+        | '\u{2212}' => '-',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        other => other,
+    }
+}
+
+fn normalize_for_fuzzy_match_cow(text: &str) -> Cow<'_, str> {
+    if is_already_fuzzy_normalized(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_ascii() {
+            out.push_str(trimmed);
+        } else {
+            for ch in trimmed.chars() {
+                out.push(map_fuzzy_char(ch));
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Upstream `normalizeForFuzzyMatch`: NFKC-ish normalization for matching
 /// (smart quotes/dashes/spaces to ASCII, trailing whitespace stripped per
 /// line).
@@ -58,22 +110,7 @@ pub fn restore_line_endings(text: &str, ending: &str) -> String {
 /// port applies the ASCII-collapsing character maps the fuzzy match
 /// relies on, which covers the characters the upstream tests exercise.
 pub fn normalize_for_fuzzy_match(text: &str) -> String {
-    let joined: String = text
-        .split('\n')
-        .map(|line| line.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
-    joined
-        .chars()
-        .map(|c| match c {
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-            | '\u{2212}' => '-',
-            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            other => other,
-        })
-        .collect()
+    normalize_for_fuzzy_match_cow(text).into_owned()
 }
 
 /// Upstream `stripBom`.
@@ -159,15 +196,30 @@ fn get_replacement_line_range(
     (start_line, end_line + 1)
 }
 
-fn apply_replacements(content: &str, replacements: &[MatchedEdit], offset: usize) -> String {
-    let mut result = content.to_owned();
-    for replacement in replacements.iter().rev() {
+fn apply_replacements_into(
+    out: &mut String,
+    content: &str,
+    replacements: &[MatchedEdit],
+    offset: usize,
+) {
+    let mut cursor = 0usize;
+    for replacement in replacements {
         let match_index = replacement.match_index - offset;
-        result.replace_range(
-            match_index..match_index + replacement.match_length,
-            &replacement.new_text,
-        );
+        out.push_str(&content[cursor..match_index]);
+        out.push_str(&replacement.new_text);
+        cursor = match_index + replacement.match_length;
     }
+    out.push_str(&content[cursor..]);
+}
+
+fn apply_replacements(content: &str, replacements: &[MatchedEdit], offset: usize) -> String {
+    let delta: isize = replacements
+        .iter()
+        .map(|r| r.new_text.len() as isize - r.match_length as isize)
+        .sum();
+    let capacity = (content.len() as isize + delta).max(0) as usize;
+    let mut result = String::with_capacity(capacity);
+    apply_replacements_into(&mut result, content, replacements, offset);
     result
 }
 
@@ -214,7 +266,7 @@ fn apply_replacements_preserving_unchanged_lines(
     }
 
     let mut original_line_index = 0;
-    let mut result = String::new();
+    let mut result = String::with_capacity(original_content.len());
     for group in &groups {
         result.extend(
             original_lines[original_line_index..group.start_line]
@@ -224,67 +276,17 @@ fn apply_replacements_preserving_unchanged_lines(
 
         let group_start_offset = base_lines[group.start_line].start;
         let group_end_offset = base_lines[group.end_line - 1].end;
-        result.push_str(&apply_replacements(
+        apply_replacements_into(
+            &mut result,
             &base_content[group_start_offset..group_end_offset],
             &group.replacements,
             group_start_offset,
-        ));
+        );
         original_line_index = group.end_line;
     }
     result.extend(original_lines[original_line_index..].iter().copied());
 
     result
-}
-
-/// Upstream `FuzzyMatchResult`.
-struct FuzzyMatchResult {
-    found: bool,
-    index: usize,
-    match_length: usize,
-    used_fuzzy_match: bool,
-    #[allow(dead_code)] // upstream field kept for grep parity
-    content_for_replacement: String,
-}
-
-/// Upstream `fuzzyFindText`.
-fn fuzzy_find_text(content: &str, old_text: &str) -> FuzzyMatchResult {
-    if let Some(exact_index) = content.find(old_text) {
-        return FuzzyMatchResult {
-            found: true,
-            index: exact_index,
-            match_length: old_text.len(),
-            used_fuzzy_match: false,
-            content_for_replacement: content.to_owned(),
-        };
-    }
-
-    let fuzzy_content = normalize_for_fuzzy_match(content);
-    let fuzzy_old_text = normalize_for_fuzzy_match(old_text);
-    match fuzzy_content.find(&fuzzy_old_text) {
-        None => FuzzyMatchResult {
-            found: false,
-            index: 0,
-            match_length: 0,
-            used_fuzzy_match: false,
-            content_for_replacement: content.to_owned(),
-        },
-        Some(fuzzy_index) => FuzzyMatchResult {
-            found: true,
-            index: fuzzy_index,
-            match_length: fuzzy_old_text.len(),
-            used_fuzzy_match: true,
-            content_for_replacement: fuzzy_content,
-        },
-    }
-}
-
-fn count_occurrences(content: &str, old_text: &str) -> usize {
-    let fuzzy_content = normalize_for_fuzzy_match(content);
-    let fuzzy_old_text = normalize_for_fuzzy_match(old_text);
-    if fuzzy_old_text.is_empty() {
-        return 0;
-    }
-    fuzzy_content.matches(&fuzzy_old_text).count()
 }
 
 fn get_not_found_error(path: &str, edit_index: usize, total_edits: usize) -> String {
@@ -364,27 +366,61 @@ pub fn apply_edits_to_normalized_content(
         }
     }
 
-    let initial_matches: Vec<FuzzyMatchResult> = normalized_edits
-        .iter()
-        .map(|edit| fuzzy_find_text(normalized_content, &edit.old_text))
-        .collect();
-    let used_fuzzy_match = initial_matches
-        .iter()
-        .any(|match_result| match_result.used_fuzzy_match);
-    let replacement_base_content = if used_fuzzy_match {
-        normalize_for_fuzzy_match(normalized_content)
-    } else {
-        normalized_content.to_owned()
-    };
-
-    let mut matched_edits: Vec<MatchedEdit> = Vec::new();
-    for (index, edit) in normalized_edits.iter().enumerate() {
-        let match_result = fuzzy_find_text(&replacement_base_content, &edit.old_text);
-        if !match_result.found {
-            return Err(get_not_found_error(path, index, normalized_edits.len()));
+    let mut cached_fuzzy_content: Option<Cow<'_, str>> = None;
+    let mut used_fuzzy_match = false;
+    for edit in &normalized_edits {
+        if normalized_content.contains(&edit.old_text) {
+            continue;
         }
+        let fuzzy = cached_fuzzy_content
+            .get_or_insert_with(|| normalize_for_fuzzy_match_cow(normalized_content));
+        let fuzzy_old = normalize_for_fuzzy_match_cow(&edit.old_text);
+        if fuzzy.contains(fuzzy_old.as_ref()) {
+            used_fuzzy_match = true;
+            break;
+        }
+    }
+    let replacement_base_content: Cow<'_, str> = if used_fuzzy_match {
+        cached_fuzzy_content
+            .take()
+            .unwrap_or_else(|| normalize_for_fuzzy_match_cow(normalized_content))
+    } else {
+        Cow::Borrowed(normalized_content)
+    };
+    let mut fuzzy_for_count: Option<Cow<'_, str>> = None;
+    let base_str = replacement_base_content.as_ref();
 
-        let occurrences = count_occurrences(&replacement_base_content, &edit.old_text);
+    let mut matched_edits: Vec<MatchedEdit> = Vec::with_capacity(normalized_edits.len());
+    for (index, edit) in normalized_edits.iter().enumerate() {
+        let mut fuzzy_old_cached: Option<Cow<'_, str>> = None;
+        let (match_index, match_length) = if let Some(exact_index) = base_str.find(&edit.old_text) {
+            (exact_index, edit.old_text.len())
+        } else {
+            let fuzzy_base: &str = if used_fuzzy_match {
+                base_str
+            } else {
+                fuzzy_for_count
+                    .get_or_insert_with(|| normalize_for_fuzzy_match_cow(base_str))
+            };
+            let fuzzy_old = fuzzy_old_cached.insert(normalize_for_fuzzy_match_cow(&edit.old_text));
+            let Some(fuzzy_index) = fuzzy_base.find(fuzzy_old.as_ref()) else {
+                return Err(get_not_found_error(path, index, normalized_edits.len()));
+            };
+            (fuzzy_index, fuzzy_old.len())
+        };
+
+        let fuzzy_base: &str = if used_fuzzy_match {
+            base_str
+        } else {
+            fuzzy_for_count.get_or_insert_with(|| normalize_for_fuzzy_match_cow(base_str))
+        };
+        let fuzzy_old = fuzzy_old_cached
+            .get_or_insert_with(|| normalize_for_fuzzy_match_cow(&edit.old_text));
+        let occurrences = if fuzzy_old.is_empty() {
+            0
+        } else {
+            fuzzy_base.matches(fuzzy_old.as_ref()).count()
+        };
         if occurrences > 1 {
             return Err(get_duplicate_error(
                 path,
@@ -396,8 +432,8 @@ pub fn apply_edits_to_normalized_content(
 
         matched_edits.push(MatchedEdit {
             edit_index: index,
-            match_index: match_result.index,
-            match_length: match_result.match_length,
+            match_index,
+            match_length,
             new_text: edit.new_text.clone(),
         });
     }

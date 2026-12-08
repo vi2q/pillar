@@ -507,6 +507,15 @@ impl SessionState {
         self.labels.get(id).map(String::as_str)
     }
 
+    pub fn get_labels(&self, ids: &[&str]) -> Vec<Option<String>> {
+        if self.labels.is_empty() {
+            return vec![None; ids.len()];
+        }
+        ids.iter()
+            .map(|id| self.labels.get(*id).cloned())
+            .collect()
+    }
+
     pub fn get_stats(&self) -> &SessionStats {
         &self.stats
     }
