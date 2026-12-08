@@ -30,8 +30,8 @@ pub struct AltScreenSearchMatch {
 }
 
 /// Visit every visible (non-escape) slice of `text` without allocating.
-/// Matches CSI (`ESC [` .. ASCII alpha), OSC (`ESC ]` .. BEL / ST), and 2-char
-/// escapes (`ESC <char>`).
+/// Matches CSI (`ESC [` .. a final byte in `0x40..=0x7E`, as ECMA-48 ends
+/// it), OSC (`ESC ]` .. BEL / ST), and 2-char escapes (`ESC <char>`).
 fn for_each_visible_chunk(text: &str, mut visit: impl FnMut(&str)) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -50,7 +50,7 @@ fn for_each_visible_chunk(text: &str, mut visit: impl FnMut(&str)) {
         match bytes[i + 1] {
             b'[' => {
                 i += 2;
-                while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
                     i += 1;
                 }
                 if i < bytes.len() {
@@ -117,29 +117,32 @@ fn build_lowered_corpus(lines: &[&str]) -> (String, Vec<CorpusRun>) {
     let mut runs: Vec<CorpusRun> = Vec::with_capacity(lines.len().saturating_mul(2));
     let mut pending_separator = false;
 
-    let push_ascii_run =
-        |haystack: &mut String, runs: &mut Vec<CorpusRun>, row: usize, start_col: usize, s: &str| {
-            let byte_start = haystack.len();
-            haystack.push_str(s);
-            haystack[byte_start..].make_ascii_lowercase();
-            let byte_end = haystack.len();
-            if let Some(prev) = runs.last_mut()
-                && prev.ascii_1to1
-                && prev.row == row
-                && prev.byte_end == byte_start
-                && prev.start_col + (prev.byte_end - prev.byte_start) == start_col
-            {
-                prev.byte_end = byte_end;
-                return;
-            }
-            runs.push(CorpusRun {
-                byte_start,
-                byte_end,
-                row,
-                start_col,
-                ascii_1to1: true,
-            });
-        };
+    let push_ascii_run = |haystack: &mut String,
+                          runs: &mut Vec<CorpusRun>,
+                          row: usize,
+                          start_col: usize,
+                          s: &str| {
+        let byte_start = haystack.len();
+        haystack.push_str(s);
+        haystack[byte_start..].make_ascii_lowercase();
+        let byte_end = haystack.len();
+        if let Some(prev) = runs.last_mut()
+            && prev.ascii_1to1
+            && prev.row == row
+            && prev.byte_end == byte_start
+            && prev.start_col + (prev.byte_end - prev.byte_start) == start_col
+        {
+            prev.byte_end = byte_end;
+            return;
+        }
+        runs.push(CorpusRun {
+            byte_start,
+            byte_end,
+            row,
+            start_col,
+            ascii_1to1: true,
+        });
+    };
 
     for (row, line) in lines.iter().enumerate() {
         let mut column = 0usize;
@@ -420,7 +423,10 @@ mod search_corpus_tests {
 
     #[test]
     fn matches_across_mid_word_ansi_sequences_and_unicode_case_folding() {
-        let lines = vec!["  \u{1b}[31mhe\u{1b}[32mllo\u{1b}[0m   Café", "BAR\u{1b}]0;t\u{7} baz"];
+        let lines = vec![
+            "  \u{1b}[31mhe\u{1b}[32mllo\u{1b}[0m   Café",
+            "BAR\u{1b}]0;t\u{7} baz",
+        ];
         let m1 = find_alt_screen_search_matches(&lines, "hello café bar");
         assert_eq!(m1.len(), 1);
         assert_eq!(
@@ -444,5 +450,9 @@ mod search_corpus_tests {
             ]
         );
         assert_eq!(strip_terminal_sequences("plain\u{1b}"), "plain");
+        assert_eq!(
+            strip_terminal_sequences("\u{1b}[2~foo\u{1b}[@bar"),
+            "foobar"
+        );
     }
 }
