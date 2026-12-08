@@ -95,13 +95,14 @@ fn build_bytes(timestamp: i64, sequence: u64, random: &[u8; 16]) -> [u8; 16] {
 }
 
 fn format_uuid(bytes: &[u8; 16]) -> String {
-    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex[0..4].join(""),
-        hex[4..6].join(""),
-        hex[6..8].join(""),
-        hex[8..10].join(""),
-        hex[10..16].join("")
-    )
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (i, &byte) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
 }
