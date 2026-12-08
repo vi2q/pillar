@@ -29,109 +29,205 @@ pub struct AltScreenSearchMatch {
     pub segments: Vec<SearchSegment>,
 }
 
-/// Strip ANSI terminal escape sequences (CSI / OSC / simple ESC pairs).
-pub fn strip_terminal_sequences(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes: Vec<char> = text.chars().collect();
-    let mut i = 0;
+/// Visit every visible (non-escape) slice of `text` without allocating.
+/// Matches CSI (`ESC [` .. ASCII alpha), OSC (`ESC ]` .. BEL / ST), and 2-char
+/// escapes (`ESC <char>`).
+fn for_each_visible_chunk(text: &str, mut visit: impl FnMut(&str)) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
     while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == '\u{1b}' {
-            // ESC [ ... final byte (CSI) or ESC ] ... BEL/ST (OSC) or 2-char escapes.
-            if i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    '[' => {
-                        i += 2;
-                        while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
-                            i += 1;
-                        }
-                        i += 1; // consume final byte
-                        continue;
-                    }
-                    ']' => {
-                        i += 2;
-                        while i < bytes.len() {
-                            if bytes[i] == '\u{7}' {
-                                i += 1;
-                                break;
-                            }
-                            if bytes[i] == '\u{1b}' && i + 1 < bytes.len() && bytes[i + 1] == '\\' {
-                                i += 2;
-                                break;
-                            }
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    _ => {
-                        i += 2;
-                        continue;
-                    }
+        let Some(rel) = text[i..].find('\u{1b}') else {
+            visit(&text[i..]);
+            return;
+        };
+        if rel > 0 {
+            visit(&text[i..i + rel]);
+        }
+        i += rel;
+        if i + 1 >= bytes.len() {
+            return;
+        }
+        match bytes[i + 1] {
+            b'[' => {
+                i += 2;
+                while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
+                    i += 1;
                 }
-            } else {
-                break;
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b']' => {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            next => {
+                let next_len = if next < 0x80 {
+                    1
+                } else {
+                    text[i + 1..].chars().next().map_or(0, char::len_utf8)
+                };
+                i += 1 + next_len;
             }
         }
-        out.push(ch);
-        i += 1;
     }
+}
+
+/// Strip ANSI terminal escape sequences (CSI / OSC / simple ESC pairs).
+pub fn strip_terminal_sequences(text: &str) -> String {
+    if !text.contains('\u{1b}') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for_each_visible_chunk(text, |chunk| out.push_str(chunk));
     out
 }
 
-/// Corpus width stand-in for grapheme width (single-cell approximation).
-fn corpus_width(text: &str) -> usize {
-    text.chars().count()
+#[derive(Debug, Clone, Copy)]
+struct CorpusRun {
+    byte_start: usize,
+    byte_end: usize,
+    row: usize,
+    start_col: usize,
+    ascii_1to1: bool,
 }
 
-fn is_whitespace_text(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(char::is_whitespace)
+#[inline]
+fn is_ascii_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-/// Build the search corpus with per-character source spans (upstream
-/// `buildSearchCorpus`): terminal sequences stripped; whitespace runs
-/// become single separators that carry no span; line boundaries act like
+/// Build the lowercased search corpus and compact run-to-source mapping in a
+/// single pass: terminal sequences stripped in-flight, whitespace runs become
+/// single space separators that carry no span, and line boundaries act like
 /// whitespace.
-fn build_search_corpus(lines: &[&str]) -> (String, Vec<Option<SearchSegment>>) {
-    let mut corpus_text = String::new();
-    let mut source: Vec<Option<SearchSegment>> = Vec::new();
+fn build_lowered_corpus(lines: &[&str]) -> (String, Vec<CorpusRun>) {
+    let est_bytes: usize = lines.iter().map(|line| line.len()).sum();
+    let mut haystack = String::with_capacity(est_bytes);
+    let mut runs: Vec<CorpusRun> = Vec::with_capacity(lines.len().saturating_mul(2));
     let mut pending_separator = false;
 
-    for (row, line) in lines.iter().enumerate() {
-        let stripped = strip_terminal_sequences(line);
-        let mut column = 0usize;
-        for grapheme in stripped.split("").filter(|s| !s.is_empty()) {
-            // char-level iteration stands in for grapheme segmentation.
-            let text = grapheme.to_string();
-            let width = corpus_width(&text);
-            if is_whitespace_text(&text) {
-                if !corpus_text.is_empty() {
-                    pending_separator = true;
-                }
-                column += width;
-                continue;
+    let push_ascii_run =
+        |haystack: &mut String, runs: &mut Vec<CorpusRun>, row: usize, start_col: usize, s: &str| {
+            let byte_start = haystack.len();
+            haystack.push_str(s);
+            haystack[byte_start..].make_ascii_lowercase();
+            let byte_end = haystack.len();
+            if let Some(prev) = runs.last_mut()
+                && prev.ascii_1to1
+                && prev.row == row
+                && prev.byte_end == byte_start
+                && prev.start_col + (prev.byte_end - prev.byte_start) == start_col
+            {
+                prev.byte_end = byte_end;
+                return;
             }
-            if pending_separator {
-                corpus_text.push(' ');
-                source.push(None);
-                pending_separator = false;
-            }
-            let span = SearchSegment {
+            runs.push(CorpusRun {
+                byte_start,
+                byte_end,
                 row,
-                start_col: column,
-                end_col: column + width,
-            };
-            for _ in 0..width {
-                corpus_text.push_str(&text);
-                source.push(Some(span));
+                start_col,
+                ascii_1to1: true,
+            });
+        };
+
+    for (row, line) in lines.iter().enumerate() {
+        let mut column = 0usize;
+        for_each_visible_chunk(line, |chunk| {
+            if chunk.is_ascii() {
+                let bytes = chunk.as_bytes();
+                let mut pos = 0usize;
+                while pos < bytes.len() {
+                    if is_ascii_ws(bytes[pos]) {
+                        let ws_start = pos;
+                        pos += 1;
+                        while pos < bytes.len() && is_ascii_ws(bytes[pos]) {
+                            pos += 1;
+                        }
+                        if !haystack.is_empty() {
+                            pending_separator = true;
+                        }
+                        column += pos - ws_start;
+                        continue;
+                    }
+                    let run_start = pos;
+                    pos += 1;
+                    while pos < bytes.len() && !is_ascii_ws(bytes[pos]) {
+                        pos += 1;
+                    }
+                    if pending_separator {
+                        haystack.push(' ');
+                        pending_separator = false;
+                    }
+                    push_ascii_run(
+                        &mut haystack,
+                        &mut runs,
+                        row,
+                        column,
+                        &chunk[run_start..pos],
+                    );
+                    column += pos - run_start;
+                }
+            } else {
+                for ch in chunk.chars() {
+                    if ch.is_whitespace() {
+                        if !haystack.is_empty() {
+                            pending_separator = true;
+                        }
+                        column += 1;
+                        continue;
+                    }
+                    if pending_separator {
+                        haystack.push(' ');
+                        pending_separator = false;
+                    }
+                    let byte_start = haystack.len();
+                    let ascii_1to1 = ch.is_ascii();
+                    if ascii_1to1 {
+                        haystack.push(ch.to_ascii_lowercase());
+                    } else {
+                        for lc in ch.to_lowercase() {
+                            haystack.push(lc);
+                        }
+                    }
+                    let byte_end = haystack.len();
+                    if ascii_1to1
+                        && let Some(prev) = runs.last_mut()
+                        && prev.ascii_1to1
+                        && prev.row == row
+                        && prev.byte_end == byte_start
+                        && prev.start_col + (prev.byte_end - prev.byte_start) == column
+                    {
+                        prev.byte_end = byte_end;
+                    } else {
+                        runs.push(CorpusRun {
+                            byte_start,
+                            byte_end,
+                            row,
+                            start_col: column,
+                            ascii_1to1,
+                        });
+                    }
+                    column += 1;
+                }
             }
-            column += width;
-        }
-        if !corpus_text.is_empty() {
+        });
+        if !haystack.is_empty() {
             pending_separator = true;
         }
     }
 
-    (corpus_text, source)
+    (haystack, runs)
 }
 
 /// Normalize a query: whitespace runs collapse to single spaces, then
@@ -149,19 +245,33 @@ pub fn find_alt_screen_search_matches(lines: &[&str], query: &str) -> Vec<AltScr
     if normalized.is_empty() {
         return Vec::new();
     }
-    let (corpus_text, source) = build_search_corpus(lines);
-
     let needle = normalized.to_lowercase();
-    let haystack = corpus_text.to_lowercase();
+    let (haystack, runs) = build_lowered_corpus(lines);
     let mut matches = Vec::new();
     let mut search_from = 0usize;
     while let Some(relative) = haystack[search_from..].find(&needle) {
         let start = search_from + relative;
         let end = start + needle.len();
         let mut segments: Vec<SearchSegment> = Vec::new();
-        for index in start..end {
-            let Some(span) = source.get(index).copied().flatten() else {
-                continue;
+        let first_run = runs.partition_point(|run| run.byte_end <= start);
+        for run in &runs[first_run..] {
+            if run.byte_start >= end {
+                break;
+            }
+            let span = if run.ascii_1to1 {
+                let ov_start = start.max(run.byte_start);
+                let ov_end = end.min(run.byte_end);
+                SearchSegment {
+                    row: run.row,
+                    start_col: run.start_col + (ov_start - run.byte_start),
+                    end_col: run.start_col + (ov_end - run.byte_start),
+                }
+            } else {
+                SearchSegment {
+                    row: run.row,
+                    start_col: run.start_col,
+                    end_col: run.start_col + 1,
+                }
             };
             match segments.last_mut() {
                 Some(previous)
@@ -176,9 +286,6 @@ pub fn find_alt_screen_search_matches(lines: &[&str], query: &str) -> Vec<AltScr
             matches.push(AltScreenSearchMatch { segments });
         }
         search_from = end;
-        if needle.is_empty() {
-            break;
-        }
     }
     matches
 }
@@ -304,5 +411,38 @@ impl Focusable for AltScreenSearchComponent {
 
     fn is_focused(&self) -> bool {
         self.focused
+    }
+}
+
+#[cfg(test)]
+mod search_corpus_tests {
+    use super::*;
+
+    #[test]
+    fn matches_across_mid_word_ansi_sequences_and_unicode_case_folding() {
+        let lines = vec!["  \u{1b}[31mhe\u{1b}[32mllo\u{1b}[0m   Café", "BAR\u{1b}]0;t\u{7} baz"];
+        let m1 = find_alt_screen_search_matches(&lines, "hello café bar");
+        assert_eq!(m1.len(), 1);
+        assert_eq!(
+            m1[0].segments,
+            vec![
+                SearchSegment {
+                    row: 0,
+                    start_col: 2,
+                    end_col: 7,
+                },
+                SearchSegment {
+                    row: 0,
+                    start_col: 10,
+                    end_col: 14,
+                },
+                SearchSegment {
+                    row: 1,
+                    start_col: 0,
+                    end_col: 3,
+                },
+            ]
+        );
+        assert_eq!(strip_terminal_sequences("plain\u{1b}"), "plain");
     }
 }

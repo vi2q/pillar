@@ -8,9 +8,13 @@
 //! cell-size query handling) stays host-side; the port exposes the
 //! pure layout math and compositing the upstream tests exercise.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use crate::stack_layout::composite_tui_line;
 use crate::stack_layout::slice_by_column;
 use crate::text_utils::visible_width;
+use crate::tui::RenderLines;
 
 /// Overlay anchor (upstream `OverlayAnchor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -304,6 +308,69 @@ pub fn prepare_overlay(
     (lines, second)
 }
 
+/// Prepare a shared overlay frame and its resolved layout without copying its
+/// lines. Returns `(lines, truncated_len, layout)`.
+pub(crate) fn prepare_overlay_shared(
+    options: Option<&OverlayOptions>,
+    overlay_lines: RenderLines,
+    term_width: usize,
+    term_height: usize,
+) -> (RenderLines, usize, ResolvedOverlayLayout) {
+    let first = resolve_overlay_layout(options, 0, term_width, term_height);
+    let len = match first.max_height {
+        Some(max_height) => overlay_lines.len().min(max_height),
+        None => overlay_lines.len(),
+    };
+    let second = resolve_overlay_layout(options, len, term_width, term_height);
+    (overlay_lines, len, second)
+}
+
+/// Composite prepared overlays onto a shared [`RenderLines`] frame, preserving
+/// `Arc<str>` handles for every line untouched by an overlay.
+pub(crate) fn composite_overlays_shared(
+    base_lines: RenderLines,
+    overlays: &[(RenderLines, usize, ResolvedOverlayLayout)],
+    term_width: usize,
+    term_height: usize,
+) -> RenderLines {
+    if overlays.is_empty() {
+        return base_lines;
+    }
+    let mut min_lines_needed = base_lines.len();
+    for &(_, line_count, layout) in overlays {
+        min_lines_needed = min_lines_needed.max(layout.row + line_count);
+    }
+    let working_height = base_lines.len().max(term_height).max(min_lines_needed);
+    let mut result: Vec<Arc<str>> = Vec::with_capacity(working_height);
+    result.extend(base_lines.iter().cloned());
+    if result.len() < working_height {
+        let empty: Arc<str> = Arc::from("");
+        result.resize(working_height, empty);
+    }
+    let viewport_start = working_height.saturating_sub(term_height);
+
+    for (lines, line_count, layout) in overlays {
+        for (index, overlay_line) in lines[..*line_count].iter().enumerate() {
+            let idx = viewport_start + layout.row + index;
+            if idx < result.len() {
+                let truncated: Cow<'_, str> = if visible_width(overlay_line) > layout.width {
+                    Cow::Owned(slice_by_column(overlay_line, 0, layout.width, true))
+                } else {
+                    Cow::Borrowed(overlay_line)
+                };
+                result[idx] = Arc::from(composite_tui_line(
+                    &result[idx],
+                    &truncated,
+                    layout.col,
+                    layout.width,
+                    term_width,
+                ));
+            }
+        }
+    }
+    Arc::from(result)
+}
+
 /// Composite prepared overlays over base lines, sorted by focus order
 /// (higher later = on top) (upstream `compositeOverlays`).
 pub fn composite_overlays(
@@ -332,12 +399,10 @@ pub fn composite_overlays(
         for (index, overlay_line) in lines.iter().enumerate() {
             let idx = viewport_start + layout.row + index;
             if idx < result.len() {
-                // Truncate overlay line to declared width before
-                // compositing.
-                let truncated = if visible_width(overlay_line) > layout.width {
-                    slice_by_column(overlay_line, 0, layout.width, true)
+                let truncated: Cow<'_, str> = if visible_width(overlay_line) > layout.width {
+                    Cow::Owned(slice_by_column(overlay_line, 0, layout.width, true))
                 } else {
-                    overlay_line.clone()
+                    Cow::Borrowed(overlay_line)
                 };
                 result[idx] = composite_tui_line(
                     &result[idx],

@@ -23,7 +23,9 @@ use crate::main_screen::{
     delete_changed_kitty_images, delete_kitty_images, expand_changed_range_for_kitty_images,
     extract_kitty_image_ids, get_kitty_image_reserved_rows,
 };
-use crate::overlay::{ResolvedOverlayLayout, SEGMENT_RESET, composite_overlays, prepare_overlay};
+use crate::overlay::{
+    ResolvedOverlayLayout, SEGMENT_RESET, composite_overlays_shared, prepare_overlay_shared,
+};
 use crate::process_terminal::Terminal;
 use crate::terminal_image::is_image_line;
 use crate::text_utils::visible_width;
@@ -229,17 +231,17 @@ impl TuiMainScreen {
 
     /// Component tree plus overlays (upstream the overlay step in `doRender`).
     ///
-    /// Without overlays (the common case) the tree's frame is handed on as-is:
-    /// the container caches already return a shared frame when nothing changed,
-    /// so composing must not copy it. Overlays are composited on owned lines.
+    /// Without visible overlays the tree's shared frame is handed on as-is.
+    /// With overlays, only the viewport rows touched by an overlay allocate new
+    /// strings; untouched history rows keep sharing their `Arc<str>` handles.
     fn compose(&mut self, width: usize, height: usize) -> RenderLines {
         let lines = self.base.render(width);
         if !self.base.has_overlay_entries() {
             return lines;
         }
-        let mut lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
         let ids = self.base.overlay_ids();
-        let mut overlays: Vec<(Vec<String>, ResolvedOverlayLayout)> = Vec::new();
+        let mut overlays: Vec<(RenderLines, usize, ResolvedOverlayLayout)> =
+            Vec::with_capacity(ids.len());
         for id in ids {
             let options = self.base.overlay_options(id).cloned().unwrap_or_default();
             if !options.is_visible(width, height) {
@@ -248,20 +250,15 @@ impl TuiMainScreen {
             let Some(component) = self.base.overlay_component_mut(id) else {
                 continue;
             };
-            let overlay_lines: Vec<String> = component
-                .render(width)
-                .iter()
-                .map(|line| line.to_string())
-                .collect();
-            overlays.push(prepare_overlay(
+            let overlay_lines = component.render(width);
+            overlays.push(prepare_overlay_shared(
                 Some(&options),
                 overlay_lines,
                 width,
                 height,
             ));
         }
-        lines = composite_overlays(lines, &mut overlays, width, height);
-        render_lines(lines)
+        composite_overlays_shared(lines, &overlays, width, height)
     }
 
     /// Append one frame line, dropping the hardware-cursor marker and adding
@@ -726,4 +723,99 @@ fn compute_line_diff(
 /// Whether the session runs in Termux (upstream `isTermuxSession`).
 pub fn is_termux_session() -> bool {
     std::env::var("TERMUX_VERSION").is_ok()
+}
+
+#[cfg(test)]
+mod overlay_compose_tests {
+    use super::*;
+    use crate::overlay::OverlayOptions;
+    use crate::tui::Component;
+    use std::time::{Duration, Instant};
+
+    struct StaticTerminal(usize, usize);
+    impl Terminal for StaticTerminal {
+        fn start(&mut self) {}
+        fn stop(&mut self) {}
+        fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+        fn write(&mut self, _data: &str) {}
+        fn read_input(&mut self, _timeout: Duration) -> Option<String> {
+            None
+        }
+        fn feed_input_bytes(&mut self, data: &str, _now: Instant) -> Vec<String> {
+            vec![data.to_string()]
+        }
+        fn flush_pending_input(&mut self, _now: Instant) -> Vec<String> {
+            Vec::new()
+        }
+        fn handle_sequence(&mut self, sequence: &str) -> Option<String> {
+            Some(sequence.to_string())
+        }
+        fn normalize_input(&self, sequence: &str) -> String {
+            sequence.to_string()
+        }
+        fn columns(&self) -> usize {
+            self.0
+        }
+        fn rows(&self) -> usize {
+            self.1
+        }
+        fn resize_if_changed(&mut self) -> bool {
+            false
+        }
+        fn kitty_protocol_active(&self) -> bool {
+            false
+        }
+        fn move_by(&mut self, _lines: i64) {}
+        fn hide_cursor(&mut self) {}
+        fn show_cursor(&mut self) {}
+        fn clear_line(&mut self) {}
+        fn clear_from_cursor(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn set_progress(&mut self, _active: bool) {}
+        fn progress_keepalive(&mut self, _now: Instant) -> bool {
+            false
+        }
+    }
+
+    struct CachedLines(RenderLines);
+    impl Component for CachedLines {
+        fn render(&mut self, _width: usize) -> RenderLines {
+            Arc::clone(&self.0)
+        }
+    }
+
+    #[test]
+    fn compose_shares_untouched_history_lines_with_visible_overlay_and_passes_through_when_hidden() {
+        let transcript: RenderLines =
+            render_lines((0..100).map(|i| format!("history line {i:03}")).collect());
+        let overlay: RenderLines = render_lines(vec!["[overlay]".to_string()]);
+
+        let mut screen = TuiMainScreen::new(Box::new(StaticTerminal(120, 20)));
+        screen.base_mut().start();
+        screen
+            .base_mut()
+            .add_child(Box::new(CachedLines(Arc::clone(&transcript))));
+        screen.base_mut().show_overlay(
+            Box::new(CachedLines(overlay)),
+            OverlayOptions {
+                visible: Some(Arc::new(|w, _| w >= 100)),
+                ..Default::default()
+            },
+        );
+
+        let hidden = screen.compose(80, 20);
+        let hidden_again = screen.compose(80, 20);
+        assert!(Arc::ptr_eq(&hidden, &hidden_again));
+        for i in 0..100 {
+            assert!(Arc::ptr_eq(&hidden[i], &transcript[i]));
+        }
+
+        let shown = screen.compose(120, 20);
+        assert_eq!(shown.len(), 100);
+        for i in 0..80 {
+            assert!(Arc::ptr_eq(&shown[i], &transcript[i]));
+        }
+        assert!(shown[80..].iter().any(|line| line.contains("[overlay]")));
+    }
 }
