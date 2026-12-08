@@ -155,33 +155,74 @@ impl std::future::Future for HostToolFuture {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct WireToolResult {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    content: Vec<Content>,
+    #[serde(default, rename = "structuredContent")]
+    structured_content: Option<serde_json::Value>,
+    #[serde(default, rename = "isError")]
+    is_error: bool,
+    #[serde(default)]
+    details: Option<serde_json::Value>,
+    #[serde(default)]
+    terminate: bool,
+}
+
 /// The host's tool result JSON into the guest's tool result.
 fn parse_tool_result(json: &str) -> Result<AgentToolResult, ToolExecuteError> {
+    if let Ok(wire) = serde_json::from_str::<WireToolResult>(json) {
+        if let Some(error) = wire.error {
+            return Err(ToolExecuteError(error));
+        }
+        return Ok(AgentToolResult {
+            structured_content: wire.structured_content,
+            is_error: wire.is_error,
+            content: wire.content,
+            details: wire.details.unwrap_or(serde_json::Value::Null),
+            usage: None,
+            added_tool_names: None,
+            terminate: wire.terminate,
+        });
+    }
+
+    // Fallback preserves lenient handling for non-object JSON or mistyped fields
+    // while still moving owned fields out of the parsed object without cloning.
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|error| ToolExecuteError(format!("bad tool result JSON: {error}")))?;
-    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
-        return Err(ToolExecuteError(error.to_string()));
+    let serde_json::Value::Object(mut map) = value else {
+        return Ok(AgentToolResult {
+            structured_content: None,
+            is_error: false,
+            content: Vec::new(),
+            details: serde_json::Value::Null,
+            usage: None,
+            added_tool_names: None,
+            terminate: false,
+        });
+    };
+    if let Some(serde_json::Value::String(error)) = map.remove("error") {
+        return Err(ToolExecuteError(error));
     }
-    let content = value
-        .get("content")
-        .and_then(|content| serde_json::from_value::<Vec<Content>>(content.clone()).ok())
+    let content = map
+        .remove("content")
+        .and_then(|content| serde_json::from_value::<Vec<Content>>(content).ok())
         .unwrap_or_default();
     Ok(AgentToolResult {
-        structured_content: value.get("structuredContent").cloned(),
-        is_error: value
-            .get("isError")
-            .and_then(serde_json::Value::as_bool)
+        structured_content: map.remove("structuredContent"),
+        is_error: map
+            .remove("isError")
+            .and_then(|v| v.as_bool())
             .unwrap_or(false),
         content,
-        details: value
-            .get("details")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
+        details: map.remove("details").unwrap_or(serde_json::Value::Null),
         usage: None,
         added_tool_names: None,
-        terminate: value
-            .get("terminate")
-            .and_then(serde_json::Value::as_bool)
+        terminate: map
+            .remove("terminate")
+            .and_then(|v| v.as_bool())
             .unwrap_or(false),
     })
 }
@@ -825,5 +866,38 @@ fn assistant(content: Vec<Content>, stop_reason: StopReason) -> pillar_ai::Assis
         raw_stop_reason: None,
         end_turn: None,
         timestamp: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tool_result_handles_fast_path_errors_and_lenient_fallbacks() {
+        let ok = parse_tool_result(
+            r#"{"content":[{"type":"text","text":"hi"}],"structuredContent":{"n":1},"details":{"k":"v"},"isError":true,"terminate":true}"#,
+        )
+        .expect("valid tool result");
+        assert_eq!(ok.content.len(), 1);
+        assert_eq!(ok.structured_content, Some(serde_json::json!({"n": 1})));
+        assert_eq!(ok.details, serde_json::json!({"k": "v"}));
+        assert!(ok.is_error);
+        assert!(ok.terminate);
+
+        let err = parse_tool_result(r#"{"error":"boom"}"#).expect_err("error string should fail");
+        assert_eq!(err.0, "boom");
+
+        // Lenient fallback: bad content shape degrades to empty content, non-string error ignored.
+        let lenient = parse_tool_result(r#"{"error":123,"content":"bad","details":{"ok":true}}"#)
+            .expect("lenient fallback");
+        assert!(lenient.content.is_empty());
+        assert_eq!(lenient.details, serde_json::json!({"ok": true}));
+
+        let non_obj = parse_tool_result("[]").expect("non-object JSON yields default result");
+        assert!(non_obj.content.is_empty());
+        assert!(non_obj.details.is_null());
+
+        assert!(parse_tool_result("{not json").is_err());
     }
 }

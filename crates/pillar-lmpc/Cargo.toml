@@ -21,6 +21,7 @@ path = "src/main.rs"
 pillar-ai = { path = "../pillar-ai", default-features = false }
 pillar-agent = { path = "../pillar-agent", default-features = false }
 futures = "0.3.31"
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
